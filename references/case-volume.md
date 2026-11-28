@@ -85,3 +85,105 @@ uvx schemathesis@4.34.3 --config-file verify.toml run openapi.json \
 
 - **PR**：每个操作 `max-examples=50`（或 80），`--phases=examples,coverage,fuzzing`，目标 < 5 分钟
 - **Nightly**：每个操作 `max-examples=300+`，`--phases=examples,coverage,fuzzing,stateful`，可接受更长时间
+
+## 统一测试计划
+
+新一轮联合测试（Schemathesis 契约/模糊测试 + Agent 多接口场景）在生成配置或用例前，必须先根据 **OpenAPI、可读技术设计文档和测试目标** 输出同一份测试计划，再以此为依据生成并执行。
+
+- **输入与待确认处理**：缺 OpenAPI、可读技术设计或测试目标时先补输入并停在输入阶段；规则缺失或与 OpenAPI 冲突时列出出处和问题，受影响逻辑标为待确认，不猜测预期。
+- **不新增确认门槛**：统一计划先输出并直接作为生成依据，无需为此新增一次用户确认；若用户明确**只要计划**，输出后即停止，不生成配置、YAML 或 pytest。
+- **既有入口保持不变**：单接口 Schemathesis 快跑、以及已确认的 `scenarios/<name>.scenario.yaml` 与 `tests/test_scenario_<name>.py` 执行入口保持原流程；多接口生成仍保留「YAML 经用户确认后才生成 pytest」和「100% 已确认必测规则计划覆盖」门槛。
+
+### 计划必备内容
+
+1. **范围与优先级**：待测接口（`method/path` 或 `operationId`）、业务链路、优先级、规则出处（OpenAPI operation 与/或技术设计章节）、排除项及原因、待确认项。
+2. **Schemathesis 目标与预算**：
+   - 按筛选后的 operation 和所选 `--phases` 写明**覆盖目标**、**适用检查**（内置 checks 与自定义 `@schemathesis.check`）、默认 `generation.max-examples` 与 `[[operations]]` 操作覆盖值。
+   - **fuzzing 样例预算上限 = 对各选中操作有效 `max-examples` 求和**（排除操作计 `0`，不纳入求和）。这是单轮 Hypothesis fuzzing 样例的预算上限，全通过或输入空间收窄时实际生成数可少于该上限，也不是全部阶段的总请求上限。
+   - 分别说明 `examples`、`coverage`、`stateful`（仅 OpenAPI 暴露可用 `links` 时适用，否则标明不适用），并将**失败缩减（shrinking）请求与主用例单列**：
+     - `examples`：使用规范显式样例**以及** 4.34.3 默认响应数据源（`extra-data-sources`）产生的数据（如前序响应中的 ID），因此缺乏显式样例时也可能有生成。
+     - `coverage`：按契约约束与配置展开全部用例（可包含默认的未声明 HTTP 方法；该阶段不支持 `max-examples`）。未能基于首次执行或既有基线可靠估算时，**不得拍固定区间，应标为「待校准」**。
+     - `shrinking`：仅在出现失败时由 Hypothesis 触发，未校准前标为「待校准」；运行确认全通过（`with_failures == 0`）时记为 `0`。
+   - 严格区分三类控制参数，**不得合并或相加为全局 HTTP 请求上限**：
+     - **fuzzing 样例预算上限**：单轮选中操作有效 `max-examples` 求和；
+     - **`--max-failures`**：失败停止条件（达到设定失败/错误次数后提前终止，不是请求配额）；
+     - **`--request-timeout`**：单次 HTTP 请求超时时限（秒，不是总请求数或总时长上限）。
+     - 注意在 Schemathesis 4.34.3 中 `--max-time` 会使 `fuzzing`/`stateful` 持续重复直至时间耗尽；按单轮 `max-examples` 控量时不启用 `max-time`，改以预计耗时和进程/CI 超时作为时间预算。
+   - **首次输出计划与校准回填**：仍须先输出统一测试计划再生成和运行。跑完后通过 `--report=json`（或 CLI 摘要 `test_cases.generated`、`with_failures`）核对主用例总数，并用 `--report=ndjson` 中 `ScenarioFinished` 事件按 `phase`（及 `recorder.label`）累加 `recorder.cases` 拆解回填各阶段实际数量；全通过时缩减记为 `0`。
+3. **Agent 多接口目标**：
+   - 复用稳定逻辑 ID、规则出处与必要见证，预估**去重用例数**（区分同路径参数化与独立分支函数）。
+   - 列出已确认必测逻辑总数 `N`、待确认项（`pending`）和不适用项（`not_applicable`），确保计划覆盖 100% 已确认必测逻辑。
+
+### 统一测试计划示例
+
+以下使用模拟订单场景（见 [模拟订单技术设计](scenario-patterns.md#模拟订单技术设计) 与 [覆盖矩阵](scenario-patterns.md#覆盖矩阵)），仅涉及普通契约与业务行为（不连真实 API、不做漏洞探测）。假设模拟 OpenAPI 含 4 个操作且**无可用 `links`**：`POST /orders`（`createOrder`）、`GET /orders/{order_id}`（`getOrder`）、`DELETE /orders/{order_id}`（`deleteOrder`）、`POST /admin/orders/reset`（`resetOrders`）。
+
+#### 1. 范围、优先级与待确认
+
+| 类型 | 对象 | 优先级 | 出处 | 处理与说明 |
+|---|---|---|---|---|
+| 选中接口/链路 | `POST /orders` (`createOrder`)、`GET /orders/{order_id}` (`getOrder`)、`DELETE /orders/{order_id}` (`deleteOrder`)；建单-查单-删单链路 | P0 | `模拟订单技术设计` §建单与数量 / §查单与清理 / §删除后状态；对应 OpenAPI operations | 纳入本轮 Schemathesis 与 Agent 场景测试 |
+| 排除接口 | `POST /admin/orders/reset` (`resetOrders`) | — | OpenAPI `POST /admin/orders/reset` | **排除**：管理重置接口，不在本次订单链路测试目标内（配置 `enabled = false`） |
+| 待确认 | `restore-deleted-order`（已删除订单是否允许恢复） | — | 技术设计 §删除后状态（仅写无约定）与 OpenAPI（无恢复操作） | 标为 `pending`，不计入已确认分母 `N`；未裁定前不得报总体达标 |
+
+#### 2. Schemathesis 计划（3 个选中操作，无可用 `links`）
+
+- **覆盖目标**：覆盖 3/4 个 OpenAPI 操作（占规范总操作 75%、范围内操作 100%）；验证正例建单/查单/删单、负例数量拒绝及响应 Schema 一致性；`stateful` 不适用。
+- **适用检查**：内置 `not_a_server_error,status_code_conformance,content_type_conformance,response_schema_conformance,negative_data_rejection`；自定义 `@schemathesis.check` 为 `check_order_id_echo`（放在 `hooks.py`，核对 `GET /orders/{order_id}` 返回 `id == order_id`，出处 `模拟订单技术设计 / 查单与清理`）。
+- **每操作有效 fuzzing 预算**（默认 `generation.max-examples = 40`，`POST /orders` 覆盖为 `80`）：
+
+| Operation | 选中状态 | 配置来源 | 有效 fuzzing 预算 | 理由 |
+|---|---|---|---|---|
+| `POST /orders` (`createOrder`) | 选中 | `[[operations]]` 覆盖 | 80 | 含数量边界与建单主入口，提高随机采样密度 |
+| `GET /orders/{order_id}` (`getOrder`) | 选中 | 默认 `generation.max-examples` | 40 | 单路径参数查询，保持标准预算 |
+| `DELETE /orders/{order_id}` (`deleteOrder`) | 选中 | 默认 `generation.max-examples` | 40 | 单路径参数删除，保持标准预算 |
+| `POST /admin/orders/reset` (`resetOrders`) | 排除 | `enabled = false` | 0 | 范围外管理接口，不纳入求和 |
+| **fuzzing 预算合计** | **3 个选中操作** | — | **160** | `80 + 40 + 40 = 160` |
+
+```toml
+# 据此生成的 schemathesis.toml 关键片段
+max-failures = 10
+request-timeout = 5.0
+generation.max-examples = 40
+hooks = ["./hooks.py"]
+
+[[operations]]
+include-name = "POST /orders"
+generation.max-examples = 80
+
+[[operations]]
+include-name = "POST /admin/orders/reset"
+enabled = false
+```
+
+- **各阶段与缩减明细（计划口径 vs 4.34.3 本地模拟校准回填）**：
+
+以下先在执行前给出「计划口径」，并在同一模拟契约（`sku` 枚举 `demo-item`、`quantity` 为 1–10 整数、`POST`/`GET`/`DELETE` 各带 1 条示例、无 `links`、未声明方法返回 `405`）上以 `schemathesis@4.34.3 --mode=all --phases=examples,coverage,fuzzing --seed=1 --workers=1 --report=json,ndjson` 实跑一轮后按阶段回填实际数字。实测数字仅作本契约校准参考，不作为其他契约的固定配额。
+
+| 阶段 / 请求类型 | 计划口径（执行前） | 实测回填（4.34.3 本地示例） | 限制语义与说明 |
+|---|---|---|---|
+| `examples` | 待校准（使用显式样例及默认响应数据源，缺显式样例也可能生成） | **5**（`POST` 1、`GET` 2、`DELETE` 2） | `GET`/`DELETE` 各多 1 条来自 `POST 201` 响应 `id` 的默认响应数据源 |
+| `coverage` | 待校准（按契约与配置展开，含默认未声明 HTTP 方法） | **47**（`POST` 35、`GET` 9、`DELETE` 3） | 由契约和 `coverage` 规则展开，不适用 `max-examples` |
+| `fuzzing` | **≤ 160**（预算上限 `80 + 40 + 40`，实际可更少） | **143**（`POST` 80、`GET` 40、`DELETE` 23） | 受选中操作有效 `max-examples` 封顶；不配 `max-time`（否则重复直到耗尽时间） |
+| `stateful` | **0**（不适用 / 未启用） | **0**（`skip: disabled`） | 模拟 OpenAPI 无可用 `links`，`--phases` 不含 `stateful` |
+| **主用例合计** | **待校准**（fuzzing 上限 160 + 待校准 `examples`/`coverage`） | **195**（`5 + 47 + 143`） | 仅统计主用例；**不存在全局 HTTP 请求总上限** |
+| **失败缩减（shrinking，单列）** | 待校准（仅失败时触发，确认全通过为 `0`） | **0**（`with_failures = 0`） | 与主用例分开统计；可用 `--no-shrink` 关闭 |
+
+- **控制参数（三者各自独立，不合并为全局请求上限）**：
+  - 单轮 fuzzing 样例预算上限：选中操作有效 `max-examples` 求和 **`160`**（`80 + 40 + 40`）。
+  - 失败停止条件：`max-failures = 10`（累计失败/错误满 10 次后提前终止）。
+  - 单次请求时限：`request-timeout = 5.0` 秒（单次 HTTP 请求超时）。
+- **如何按报告核对回填**：
+  1. 主用例总数与失败数取自 CLI 摘要或 JSON 报告的 `test_cases.generated`（`195`）与 `test_cases.with_failures`（`0`，故缩减请求为 `0`）。
+  2. 分阶段与分操作数量取自 NDJSON 报告中的 `ScenarioFinished` 事件，按 `phase` 与 `recorder.label` 累加 `len(recorder.cases)`，校验 `5 + 47 + 143 = 195` 与 `test_cases.generated` 一致。
+- **选项理由与时间预算**：选用 `--phases=examples,coverage,fuzzing --mode=all`，同时覆盖正例与 422 负例拒绝，且无可用 `links` 故不选 `stateful`（避免在无 `links` 时仅凭参数名推断运行 `stateful`）。不开启 `max-time` 以避免重复 fuzzing 超出单轮预算；预计耗时预算为 **< 30 秒**（假设测试环境单请求平均延迟 ≤ 50 ms，上述本地实跑耗时约 2 秒内）。
+
+#### 3. Agent 多接口计划（复用模拟订单 8 项逻辑）
+
+- **必测逻辑与出处**：复用 [覆盖矩阵](scenario-patterns.md#覆盖矩阵) 的 8 项已确认逻辑（`create-normal`、`create-id`、`lookup-found`、`lookup-same-id`、`accept-max`、`reject-zero`、`delete-created`、`lookup-after-delete`），每项均绑定技术设计与 OpenAPI 出处及必要见证断言；已确认必测逻辑总数 **`N = 8`**，计划覆盖 **`8/8 (100%)`**。
+- **预估去重用例数**：**4 个唯一 case ID**，对应 **3 个 pytest 函数**：
+  - 参数化共用 1 个函数：`order-normal`、`order-max-quantity`（同路径同断言，仅 `quantity` 为 2 与 10）。
+  - 独立函数 2 个：`order-invalid-quantity`（拒绝路径）、`order-deleted-not-found`（创建-删除-再查路径）。
+- **用例复用与多见证**：`order-normal` 复用见证 `create-normal`、`create-id`、`lookup-found`、`lookup-same-id` 共 4 项逻辑；`order-deleted-not-found` 复用见证 `delete-created`、`lookup-after-delete` 共 2 项逻辑。若单条逻辑需要多个必要见证（例如同一逻辑同时要求两个步骤或两个用例的断言），全部见证均须在计划中绑定且运行求值后才算覆盖。
+- **待确认与不适用**：`pending` 1 项（`restore-deleted-order`：已删除订单是否允许恢复，不计入 `N=8`）；`not_applicable` 1 项（`事务回滚`：模拟切片仅单资源同步操作，无事务契约）。
+- **生成顺序**：按此计划先输出 `schemathesis.toml`、`hooks.py` 与 `scenarios/create_then_get_order.scenario.yaml` 草稿；待用户确认 YAML 草稿后，再生成 `tests/test_scenario_create_then_get_order.py` 并汇总 [测试分析报告](test-report.md)。

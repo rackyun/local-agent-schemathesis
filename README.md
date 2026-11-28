@@ -6,7 +6,7 @@
 | --- | --- |
 | 检查接口是否符合 OpenAPI | Schemathesis 运行规范中的示例，并生成边界用例和正负例。 |
 | 根据接口依赖自动串联请求 | OpenAPI 有可用的 `links`（接口间参数映射）时，使用 Schemathesis 的 `stateful` 阶段。 |
-| 验证指定的多接口业务链路 | 提供 OpenAPI、技术设计文档和测试目标，确认 YAML 草稿后，由 Agent 生成独立的 pytest 测试。 |
+| 验证指定的多接口业务链路（或联合测试） | 提供 OpenAPI、技术设计文档和测试目标，先输出[统一测试计划](references/case-volume.md#统一测试计划)，再生成配置、确认 YAML 草稿并生成独立的 pytest 测试。 |
 
 ## 快速开始
 
@@ -30,8 +30,8 @@
 
    > 请读取 `openapi.yaml` 和 `docs/order-flow.md`，验证创建订单后能用返回的 ID 查到同一笔订单，并在测试结束后清理。先给我看 YAML 草稿。
 
-2. Agent 先复用工作区或你已提供的资料。缺少可读取的设计时，先索取并说明要填写哪些内容。设计可读但规则缺失或与 OpenAPI 冲突时，Agent 列出具体问题，受影响的逻辑标为待确认。查看 `scenarios/create_then_get_order.scenario.yaml` 中的规则出处、用例、断言和清理方式，确认当前版本后，Agent 才生成 `tests/test_scenario_create_then_get_order.py`。
-3. 在待测项目中设置测试服务地址 `API_BASE_URL` 和 Bearer 测试令牌 `API_TOKEN`，然后单独运行已经生成的 Python 测试。YAML 用于记录和确认场景，pytest 执行对应的 Python 文件。
+2. Agent 先复用工作区或你已提供的资料。缺少 OpenAPI、测试目标或可读取的技术设计时，先索取并说明要填写哪些内容；设计可读但规则缺失或与 OpenAPI 冲突时，Agent 列出具体问题，受影响的逻辑标为待确认。新一轮联合测试会先基于 OpenAPI、技术设计和目标输出一份[统一测试计划](references/case-volume.md#统一测试计划)（含筛选后的 Schemathesis 操作预算/阶段/检查与 Agent 逻辑覆盖/去重用例估算；若你只要计划则到此结束，不生成文件）。计划本身无需额外确认，Agent 直接据此生成所需配置及 `scenarios/create_then_get_order.scenario.yaml` 中的规则出处、用例、断言和清理方式；确认当前 YAML 草稿后，才生成 `tests/test_scenario_create_then_get_order.py`。
+3. 单接口 Schemathesis 测试仍按上方「快速开始」直接运行；已有已确认 YAML 对应的 Python 测试也无需重新规划，在待测项目中设置测试服务地址 `API_BASE_URL` 和 Bearer 测试令牌 `API_TOKEN` 后可直接运行。
 
    ```bash
    uvx --with requests pytest -q tests/test_scenario_create_then_get_order.py
@@ -44,6 +44,6 @@
 | 想做什么 | 文档 |
 | --- | --- |
 | 审查 OpenAPI、运行测试或重放失败 | [技能工作流](SKILL.md) |
-| 配置生成量和单个操作的覆盖范围 | [用例数量与配置示例](references/case-volume.md) |
+| 配置生成量、单操作覆盖与统一测试计划 | [用例数量、配置与统一计划示例](references/case-volume.md) |
 | 为接口添加业务断言 | [自定义检查与 hooks 示例](references/hooks-examples.md) |
 | 配置 PR 快测和夜间测试 | [GitHub Actions 模板](references/ci-examples.md) |

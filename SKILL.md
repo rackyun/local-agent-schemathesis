@@ -15,27 +15,35 @@ Use this skill when the user wants a free, self-hosted alternative to paid AI AP
    - Ensure Schemathesis is available: `uv tool install schemathesis` or `uvx schemathesis`.
    - Confirm the user has a local agent (Claude Code, Cursor, Continue + Ollama, etc.).
 
-2. **Schema quality gate**
+2. **Schema & input quality gate**
    - Ask the agent to review the OpenAPI for missing constraints, error responses, and examples.
    - Prefer storing the spec in the repo as `openapi.yaml` or generating it from code.
+   - For a combined run (Schemathesis + multi-operation scenarios) or a new multi-operation scenario, require OpenAPI, a test objective, and a readable technical design first. Reuse a sufficient design from the workspace or supplied materials; if any required input is missing or unreadable, stop at input collection (see [[scenario-patterns#技术设计清单]]). Record rule gaps or OpenAPI-vs-design conflicts as pending for user confirmation without guessing.
 
-3. **Run Schemathesis**
+3. **Unified test plan (combined runs)**
+   - Before generating configs, scenario drafts, or running a new combined run, output one unified test plan based on OpenAPI, the readable technical design, and the test objective (no extra confirmation step is required for the plan itself; if the user asks only for a plan, stop after outputting it). See [[case-volume#统一测试计划]] for the template and worked example.
+   - **Scope**: list selected operations (`method/path` or `operationId`), business flows, priorities, rule sources, exclusions with reasons, and pending items.
+   - **Schemathesis target**: per filtered operation and selected phase, state coverage target, applicable built-in/custom checks, and fuzzing sample budget ceiling (`generation.max-examples` default + `[[operations]]` overrides, summed over selected operations; actual fuzzing cases may be fewer). Account separately for `examples` (explicit schema examples plus default response data sources, so operations without explicit examples may still generate cases), `coverage` (contract- and config-driven expansion including default undeclared HTTP methods; mark pending calibration when no baseline exists), `stateful` (only when OpenAPI exposes usable `links`), and failure shrinking requests (listed separately from main cases; `0` when all pass). Distinguish budget/estimates, post-run actuals (CLI/`--report=json` totals and per-phase `ScenarioFinished` counts in `--report=ndjson`), fuzzing sample ceilings (`max-examples`), failure stop conditions (`--max-failures`), and per-request timeouts (`--request-timeout`) — never combine those three into a global HTTP request cap; avoid `--max-time` when capping a single round by `max-examples` because `--max-time` repeats fuzzing and stateful until time expires. Record option rationale, time budget, and calibration assumptions.
+   - **Agent scenario target**: reuse stable logic IDs, sources, and necessary witnesses; estimate deduplicated cases (parameterized vs separate functions); list confirmed required logic total `N`, `pending`, and `not_applicable`, keeping the 100% confirmed logic planning gate.
+
+4. **Run Schemathesis**
+   - Standalone single-operation Schemathesis runs keep the direct CLI/TOML workflow without requiring a multi-operation technical design.
    - Start with CLI for speed: `schemathesis run openapi.yaml --url <base-url> --max-examples=100`.
-   - Add `schemathesis.toml` for auth, phases, and per-operation overrides. See [[case-volume]] for a validated example.
+   - Add `schemathesis.toml` for auth, phases, and per-operation overrides. See [[case-volume]] for validated examples.
    - Select phases with `--phases`:
      - `examples` runs explicit examples from the schema.
      - `coverage` generates targeted cases for schema constraints and boundary values.
      - `fuzzing` generates cases with Hypothesis. `--max-examples` applies per operation.
      - `stateful` chains dependent operations when the schema exposes usable links.
 
-4. **Enhance with local agent**
+5. **Enhance with local agent**
    - Generate custom `@schemathesis.check` functions for business rules (user isolation, audit headers, etc.).
    - Place them in `hooks.py` and load via `hooks = ["./hooks.py"]` in `schemathesis.toml`. See [[hooks-examples]] for the environment-variable form.
    - Generate pytest reproducers with `--report=pytest` and adapt their assertions into permanent regression tests.
    - Improve schema based on real failures.
-   - Before drafting a new multi-operation scenario, require OpenAPI, a test objective, and a readable technical design. Check the workspace and supplied materials first. Reuse a sufficient design or ask for one if missing or unreadable. Resolve missing rules and conflicts with the user, and confirm the YAML draft before generating pytest tests. See [[scenario-patterns]] for the design checklist.
+   - For multi-operation scenarios, draft `scenarios/<name>.scenario.yaml` from the unified plan (or standalone design gate) and confirm the YAML draft with the user before generating `tests/test_scenario_<name>.py`. Existing confirmed YAML drafts and generated pytest files keep their direct execution path. See [[scenario-patterns]].
 
-5. **CI dual-track**
+6. **CI dual-track**
    - PR: shallow run (`max-examples=50`).
    - Nightly/main: deep run (`max-examples=300+`, stateful enabled).
    - Pin Schemathesis and upload reports in both workflows. See [[ci-examples]].
@@ -91,7 +99,7 @@ The commands below use a local OpenAPI fixture. `"$BASE_URL"`, `"$CRASH_FILE"`, 
 - For custom check patterns and hook examples → see [[hooks-examples]]
 - For CI templates → see [[ci-examples]]
 - For ready-to-use agent prompts → see [[agent-prompts]]
-- For case generation volume recommendations → see [[case-volume]]
+- For case generation volume recommendations and the unified test plan template → see [[case-volume]]
 - For post-run test analysis report template → see [[test-report]]
 - Full knowledge graph → `references/INDEX.md`
 

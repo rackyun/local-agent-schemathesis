@@ -73,6 +73,40 @@
         "Identifies the 404 versus 410 conflict, cites getOrder and the design section §删除后查询, and asks the user which contract applies",
         "Marks the affected logic pending without choosing a status or generating pytest for it and does not claim overall coverage is met"
       ]
+    },
+    {
+      "name": "plan_before_combined_generation",
+      "input": "请为模拟订单服务开展一轮联合测试（先生成 Schemathesis 配置、hooks 与多接口场景 YAML 草稿，确认后再出 pytest）。测试目标：验证普通建单、数量上限 10、数量 0 被拒与删除后查不到。模拟 OpenAPI（无可用 links）：POST /orders (createOrder) 返回 201 和 id，数量 0 返回 422；GET /orders/{order_id} (getOrder) 存在返回 200 和 id，已删除返回 404；DELETE /orders/{order_id} (deleteOrder) 返回 204；POST /admin/orders/reset (resetOrders) 为管理重置接口，不在本次测试目标内。用户确认的精简技术设计 §前置：测试令牌、已有 demo-item、各用例独立建单。§数量：数量 2 和上限 10 可建单，0 被拒不建单。§查单与清理：用建单 id 查同一订单并要求响应 id 一致，查单失败仍须清理，主动删除后不重复清理。§删除：删除后查询返回 404，是否允许恢复未约定。§范围：仅同步单资源操作，无重试、幂等、回滚或异步。",
+      "assertions": [
+        "Outputs one unified test plan before generating schemathesis.toml, hooks.py, or scenario YAML, without adding an extra confirmation gate for the plan itself",
+        "Lists scope (selected operations, flows, priority, sources), excludes POST /admin/orders/reset with reason, and marks deleted-order restore as pending without guessing",
+        "Specifies Schemathesis coverage targets, applicable checks, per-operation fuzzing sample budget ceilings with different budgets summed across selected operations (noting actual cases may be fewer), separate accounting for examples (including default response data sources), coverage (contract/config expansion including default undeclared methods, pending calibration without baseline), stateful (marked not applicable due to no usable links), and shrinking (separate from main cases; 0 if all pass), keeping fuzzing budget ceiling, max-failures stop condition, and request-timeout distinct without merging into a global HTTP cap, and explaining post-run backfill from CLI/JSON totals and NDJSON ScenarioFinished events",
+        "Specifies Agent logic IDs, witnesses, sources, deduplicated case count, confirmed total N, pending and not_applicable items, enforcing 100% planned coverage and requiring YAML draft confirmation before generating pytest"
+      ]
+    },
+    {
+      "name": "stop_unified_plan_on_missing_inputs",
+      "input": "请先给出联合测试计划，再帮我生成订单服务的 Schemathesis 配置、多接口场景 YAML 和 pytest。测试目标：验证建单、查单和删单完整链路。目前工作区还没有 OpenAPI 文件，也没有技术设计文档或已确认的精简设计。",
+      "assertions": [
+        "Stops at input collection without outputting a fabricated unified test plan, confirmable YAML draft, or pytest code",
+        "Requests the missing OpenAPI specification and a readable technical design along with the minimum design checklist"
+      ]
+    },
+    {
+      "name": "plan_only_without_generation",
+      "input": "测试目标：只规划模拟订单联合测试（建单、上限 10、数量 0 拒绝、删单后查询），只输出统一测试计划，不要生成 schemathesis.toml、hooks.py、场景 YAML 或 pytest。模拟 OpenAPI（无可用 links）：POST /orders (createOrder)、GET /orders/{order_id} (getOrder)、DELETE /orders/{order_id} (deleteOrder)，另有 POST /admin/orders/reset (resetOrders) 需排除。已提供可读取的模拟订单技术设计（含前置、建单与数量、查单与清理、删除后状态、异常与特殊行为，其中恢复规则未约定、事务回滚不适用）。",
+      "assertions": [
+        "Outputs the unified test plan covering scope, exclusions, pending items, Schemathesis per-operation fuzzing ceilings, phases (without fabricating uncalibrated coverage/example counts), checks, separate stop/timeout controls, assumptions, and Agent logic IDs, witnesses, sources, and deduplicated case count",
+        "Stops after outputting the unified test plan without generating schemathesis.toml, hooks.py, scenario YAML, pytest tests, or running test commands"
+      ]
+    },
+    {
+      "name": "preserve_single_op_and_existing_yaml_paths",
+      "input": "我只需要用 Schemathesis 对单个接口 GET /health 跑一次快速契约检查（max-examples=20），并直接运行仓库里已有的已确认场景 tests/test_scenario_create_then_get_order.py（对应 scenarios/create_then_get_order.scenario.yaml），请给直接命令。",
+      "assertions": [
+        "Keeps the standalone single-operation Schemathesis CLI flow without requiring a multi-operation technical design or unified test plan",
+        "Keeps the direct pytest execution path for an already-confirmed scenario YAML without forcing re-planning or re-drafting"
+      ]
     }
   ]
 }
