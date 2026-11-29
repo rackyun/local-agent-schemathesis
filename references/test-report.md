@@ -10,9 +10,10 @@ connections: [case-volume, agent-prompts, ci-examples]
 ## 必须包含的章节
 
 1. **概览**
-   - 运行时间、总用例数、通过/失败/跳过数量
-   - 覆盖的操作数 / 总操作数
-   - 使用的 max-examples、phases、是否启用 stateful
+   - 运行时间、`exit_code`、主用例数（`test_cases.generated`）、通过/失败（`with_failures`）/错误（`errored`）/跳过数量，探针请求单独列示
+   - 覆盖的操作数（`selected` / `tested` / `errored` / `skipped` 及 `skip_reasons`）/ 总操作数
+   - 使用的 `max-examples`、各 `phases` 状态与 `skip_reason`、是否启用 `stateful`、缩减次数（缺证据标未知）
+   - 若跑出错误、空跑、阶段跳过或对账不一致，不得仅因 `with_failures == 0` 报通过
 
 2. **失败分析**（按优先级排序）
    - 失败接口 + 方法
@@ -37,6 +38,22 @@ connections: [case-volume, agent-prompts, ci-examples]
 7. **多接口场景**（运行场景时填写）
    - 记录场景名、每步通过 / 失败 / 跳过、变量来源和去向，以及清理结果。
    - 用状态码、断言或异常说明首个失败步骤。证据不足时将根因标记为待确认。
+
+## Schemathesis 判定与回填规则
+
+Schemathesis 4.34.3 报告禁止仅凭 `with_failures == 0` 判为通过。请使用 `--report=json,ndjson` 并联合读取 `exit_code`、`test_cases`（`generated` / `with_failures` / `errored`）、`phases`（`status` / `skip_reason`）与 `operations`（`selected` / `tested` / `errored` / `skipped` / `skip_reasons`）。上述关键字段必须具备有效类型与非负数值（如 `test_cases` 不得为 `null`、计数与 `failures`/`errors` 明细不得矛盾）：
+
+| 状态结论 | 触发条件 | 说明与缩减计数 |
+|---|---|---|
+| **通过** | `exit_code == 0`、固定四阶段 `examples`/`coverage`/`fuzzing`/`stateful` 均有有效记录（计划选中阶段均为 `success`，未选阶段均为 `skip`）、`operations.errored == 0`、无计划内跳过、`generated > 0`、`errored == 0`、`with_failures == 0`、`failures`/`errors` 明细均为空，且非探针分阶段合计与 `generated` 对账一致 | 唯一可判全通过的情况；缩减请求记 **`0`** |
+| **错误** | 关键字段有效且 `test_cases.errored > 0`、任一选中阶段 `status == "error"` 或 `operations.errored > 0`（如网络不可达导致 `errored=5, with_failures=0, exit_code=1`）；若同时缺少 `ScenarioFinished` 仍保留错误状态并标不可信 | 保留实际错误状态，不得报通过；缩减记 **未知** |
+| **未执行（空跑）** | 关键字段有效、`test_cases.generated == 0` 且 NDJSON 非探针数亦为 `0`，同时 `operations.tested == 0` 或 `exit_code == 2`（如 `No examples in schema`），且无错误 | 可信空跑，不得报通过；缩减记 **未知** |
+| **跳过** | 关键字段有效、`operations.skipped > 0` 或计划选中阶段 `status == "skip"` | 记录 `skip_reason`；缩减记 **未知** |
+| **部分完成** | 关键字段有效且存在 `with_failures > 0`、部分选中阶段/操作失败、未选阶段意外执行（非 `skip`），或 `generated > 0` 时仅缺少 `ScenarioFinished`（含通过形 JSON 缺 NDJSON 时） | 不可判总体通过，缺 `ScenarioFinished` 或未选阶段意外执行时同时标不可信；缩减记 **未知（缺证据）** |
+| **不可采信** | 报告为空对象 `{}`、`test_cases` 等关键字段缺失/类型非法、固定四阶段缺记录（如缺 `stateful`）、计数为 `0` 但 `failures`/`errors` 明细非空、`generated == 0` 但 NDJSON 有主用例事件、`generated > 0` 却出现 `tested == 0` 或 `exit_code == 2`（非真实错误）、非法 NDJSON，或非探针合计与 `generated` 不一致 | 不得判通过或可信空跑；缩减记 **未知** |
+
+- **非探针主用例统计与探针单列**：从 NDJSON `ScenarioFinished` 事件读取 `recorder.cases`，仅将 `not case.get("is_probe", False)` 计入非探针主用例，按 `phase` 与 `recorder.label` 累加；`is_probe == true` 的探针请求（如鉴权探针）**单独列示，不计入主用例**。
+- **分阶段对账**：`sum(各阶段非探针主用例)` 必须等于 JSON `test_cases.generated`。两者不等或存在非法 NDJSON 行时标为**不可采信**；`generated > 0` 但缺少 `ScenarioFinished` 事件时对账失败、结果标**不可信**（保留已有错误状态或记为**部分完成**），均不得判通过，缩减记**未知**。可用 `evals/verify_artifacts.py` 离线核对（详见 [用例数量与统一计划](case-volume.md#离线产物核验入口)）。
 
 ## 报告模板（可直接要求 Agent 填充）
 

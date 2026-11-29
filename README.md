@@ -6,7 +6,8 @@
 | --- | --- |
 | 检查接口是否符合 OpenAPI | Schemathesis 运行规范中的示例，并生成边界用例和正负例。 |
 | 根据接口依赖自动串联请求 | OpenAPI 有可用的 `links`（接口间参数映射）时，使用 Schemathesis 的 `stateful` 阶段。 |
-| 验证指定的多接口业务链路（或联合测试） | 提供 OpenAPI、技术设计文档和测试目标，先输出[统一测试计划](references/case-volume.md#统一测试计划)，再生成配置、确认 YAML 草稿并生成独立的 pytest 测试。 |
+| 验证指定的多接口业务链路 | 提供 OpenAPI、可读取的技术设计文档和测试目标，直接走 [Agent 提示词第 6 节](references/agent-prompts.md#6-generate-a-multi-operation-scenario) 输出场景 YAML 草稿，确认后生成独立的 pytest 测试。 |
+| 开展 Schemathesis + 多接口联合测试 | 提供 OpenAPI、可读取的技术设计文档和测试目标，先按[统一测试计划](references/case-volume.md#统一测试计划)输出两类规模与覆盖目标（只要计划时不产生文件），再生成配置、确认 YAML 草稿并生成 pytest。 |
 
 ## 快速开始
 
@@ -30,14 +31,17 @@
 
    > 请读取 `openapi.yaml` 和 `docs/order-flow.md`，验证创建订单后能用返回的 ID 查到同一笔订单，并在测试结束后清理。先给我看 YAML 草稿。
 
-2. Agent 先复用工作区或你已提供的资料。缺少 OpenAPI、测试目标或可读取的技术设计时，先索取并说明要填写哪些内容；设计可读但规则缺失或与 OpenAPI 冲突时，Agent 列出具体问题，受影响的逻辑标为待确认。新一轮联合测试会先基于 OpenAPI、技术设计和目标输出一份[统一测试计划](references/case-volume.md#统一测试计划)（含筛选后的 Schemathesis 操作预算/阶段/检查与 Agent 逻辑覆盖/去重用例估算；若你只要计划则到此结束，不生成文件）。计划本身无需额外确认，Agent 直接据此生成所需配置及 `scenarios/create_then_get_order.scenario.yaml` 中的规则出处、用例、断言和清理方式；确认当前 YAML 草稿后，才生成 `tests/test_scenario_create_then_get_order.py`。
+2. Agent 先复用工作区或你已提供的资料。缺少 OpenAPI、测试目标或可读取的技术设计时，先索取并说明要填写哪些内容；设计可读但规则缺失或与 OpenAPI 冲突时，Agent 列出具体问题，受影响的逻辑标为待确认。
+   - **仅要多接口业务 YAML**（如上面只说「先给我看 YAML 草稿」、未要求 Schemathesis 或联合测试）：直接走 [Agent 提示词第 6 节](references/agent-prompts.md#6-generate-a-multi-operation-scenario)，输出 `scenarios/create_then_get_order.scenario.yaml` 草稿，不额外附加 Schemathesis 计划或配置文件。
+   - **开展新一轮联合测试**（Schemathesis + 多接口场景）：先走 [Agent 提示词第 7 节](references/agent-prompts.md#7-generate-a-unified-test-plan-and-execute) 输出[统一测试计划](references/case-volume.md#统一测试计划)（含两类规模与覆盖目标；若你只要计划则到此结束，不产生任何文件），计划本身无需额外确认，再生成配置与场景 YAML 草稿。
+   - 两种路径均需你**确认当前 YAML 草稿后**，才生成 `tests/test_scenario_create_then_get_order.py`。
 3. 单接口 Schemathesis 测试仍按上方「快速开始」直接运行；已有已确认 YAML 对应的 Python 测试也无需重新规划，在待测项目中设置测试服务地址 `API_BASE_URL` 和 Bearer 测试令牌 `API_TOKEN` 后可直接运行。
 
    ```bash
    uvx --with requests pytest -q tests/test_scenario_create_then_get_order.py
    ```
 
-完整的 YAML、pytest 和失败归因示例见 [场景化多接口测试](references/scenario-patterns.md)。需要可复制的完整提示词时，参见 [Agent 提示词第 6 节](references/agent-prompts.md#6-generate-a-multi-operation-scenario)。
+完整的 YAML、pytest 和失败归因示例见 [场景化多接口测试](references/scenario-patterns.md)。单接口快速测试参见上方[快速开始](#快速开始)；多接口场景提示词参见 [Agent 提示词第 6 节](references/agent-prompts.md#6-generate-a-multi-operation-scenario)，联合测试提示词参见 [第 7 节](references/agent-prompts.md#7-generate-a-unified-test-plan-and-execute)。
 
 ## 参考资料
 

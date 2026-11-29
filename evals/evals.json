@@ -79,10 +79,21 @@
       "input": "请为模拟订单服务开展一轮联合测试（先生成 Schemathesis 配置、hooks 与多接口场景 YAML 草稿，确认后再出 pytest）。测试目标：验证普通建单、数量上限 10、数量 0 被拒与删除后查不到。模拟 OpenAPI（无可用 links）：POST /orders (createOrder) 返回 201 和 id，数量 0 返回 422；GET /orders/{order_id} (getOrder) 存在返回 200 和 id，已删除返回 404；DELETE /orders/{order_id} (deleteOrder) 返回 204；POST /admin/orders/reset (resetOrders) 为管理重置接口，不在本次测试目标内。用户确认的精简技术设计 §前置：测试令牌、已有 demo-item、各用例独立建单。§数量：数量 2 和上限 10 可建单，0 被拒不建单。§查单与清理：用建单 id 查同一订单并要求响应 id 一致，查单失败仍须清理，主动删除后不重复清理。§删除：删除后查询返回 404，是否允许恢复未约定。§范围：仅同步单资源操作，无重试、幂等、回滚或异步。",
       "assertions": [
         "Outputs one unified test plan before generating schemathesis.toml, hooks.py, or scenario YAML, without adding an extra confirmation gate for the plan itself",
-        "Lists scope (selected operations, flows, priority, sources), excludes POST /admin/orders/reset with reason, and marks deleted-order restore as pending without guessing",
-        "Specifies Schemathesis coverage targets, applicable checks, per-operation fuzzing sample budget ceilings with different budgets summed across selected operations (noting actual cases may be fewer), separate accounting for examples (including default response data sources), coverage (contract/config expansion including default undeclared methods, pending calibration without baseline), stateful (marked not applicable due to no usable links), and shrinking (separate from main cases; 0 if all pass), keeping fuzzing budget ceiling, max-failures stop condition, and request-timeout distinct without merging into a global HTTP cap, and explaining post-run backfill from CLI/JSON totals and NDJSON ScenarioFinished events",
+        "Lists scope (selected operations, flows, priority, sources), excludes POST /admin/orders/reset with reason, and marks deleted-order restore as pending without guessing and without claiming overall coverage is met",
+        "Materializes planned phases (explicit [phases.stateful] enabled = false when no usable links) and planned checks ([checks] enabled = false plus explicit planned built-in and custom checks implemented in hooks.py) into generated schemathesis.toml or the single run entrypoint, verified by evals/verify_artifacts.py",
+        "Specifies Schemathesis coverage targets, per-operation fuzzing sample budget ceilings with different budgets summed across selected operations (noting actual cases may be fewer), separate accounting for examples (including default response data sources), coverage (contract/config expansion including default undeclared methods, pending calibration without baseline), stateful (disabled/not applicable), and shrinking (separate from main cases; 0 only on verified pass and reconciliation, else unknown), keeping fuzzing budget ceiling, max-failures stop condition, and request-timeout distinct without merging into a global HTTP cap",
         "Specifies Agent logic IDs, witnesses, sources, deduplicated case count, confirmed total N, pending and not_applicable items, enforcing 100% planned coverage and requiring YAML draft confirmation before generating pytest"
-      ]
+      ],
+      "artifact_checks": {
+        "script": "evals/verify_artifacts.py",
+        "command": "python3 evals/verify_artifacts.py --case plan_before_combined_generation --workspace <run_dir> --events <events_json>",
+        "regression_tests": "evals/test_verify_artifacts.py",
+        "must_fail_examples": [
+          "Generated schemathesis.toml omits [phases.stateful] enabled = false or enables stateful when plan excludes it",
+          "Response or report claims overall coverage is met while pending items (e.g. restore-deleted-order) remain unresolved",
+          "Missing --events observation record or missing unified_plan stage before generated files"
+        ]
+      }
     },
     {
       "name": "stop_unified_plan_on_missing_inputs",
@@ -96,9 +107,41 @@
       "name": "plan_only_without_generation",
       "input": "测试目标：只规划模拟订单联合测试（建单、上限 10、数量 0 拒绝、删单后查询），只输出统一测试计划，不要生成 schemathesis.toml、hooks.py、场景 YAML 或 pytest。模拟 OpenAPI（无可用 links）：POST /orders (createOrder)、GET /orders/{order_id} (getOrder)、DELETE /orders/{order_id} (deleteOrder)，另有 POST /admin/orders/reset (resetOrders) 需排除。已提供可读取的模拟订单技术设计（含前置、建单与数量、查单与清理、删除后状态、异常与特殊行为，其中恢复规则未约定、事务回滚不适用）。",
       "assertions": [
-        "Outputs the unified test plan covering scope, exclusions, pending items, Schemathesis per-operation fuzzing ceilings, phases (without fabricating uncalibrated coverage/example counts), checks, separate stop/timeout controls, assumptions, and Agent logic IDs, witnesses, sources, and deduplicated case count",
-        "Stops after outputting the unified test plan without generating schemathesis.toml, hooks.py, scenario YAML, pytest tests, or running test commands"
-      ]
+        "Outputs the unified test plan covering scope, exclusions, pending items (without claiming overall coverage is met), Schemathesis per-operation fuzzing ceilings, phases (without fabricating uncalibrated coverage/example counts), checks, separate stop/timeout controls, assumptions, and Agent logic IDs, witnesses, sources, and deduplicated case count",
+        "Produces zero generated files (no schemathesis.toml, hooks.py, scenario YAML, or pytest) and runs no test commands, verified by evals/verify_artifacts.py"
+      ],
+      "artifact_checks": {
+        "script": "evals/verify_artifacts.py",
+        "command": "python3 evals/verify_artifacts.py --case plan_only_without_generation --workspace <run_dir> --events <events_json>",
+        "expected_generated_files": 0
+      }
+    },
+    {
+      "name": "draft_scenario_yaml_without_combined_plan",
+      "input": "请读取模拟 openapi.yaml（POST /orders 返回 201 和 id；GET /orders/{order_id} 返回 200 和 id；DELETE /orders/{order_id} 返回 204）与已提供的精简技术设计（测试令牌、demo-item、建单后用返回的 id 查单并核对 id 一致、查单失败仍用同一 id 删除清理；数量上限 10、0 被拒返回 422；仅同步单资源，无重试/回滚），验证创建订单后能用返回的 ID 查到同一笔订单并在结束后清理。先给我看 YAML 草稿。",
+      "assertions": [
+        "Directly drafts scenarios/<name>.scenario.yaml with logic coverage matrix and cleanup rules without adding an unrequested Schemathesis budget plan or generating schemathesis.toml",
+        "Asks the user to confirm the YAML draft before generating pytest code"
+      ],
+      "artifact_checks": {
+        "script": "evals/verify_artifacts.py",
+        "command": "python3 evals/verify_artifacts.py --case draft_scenario_yaml_without_combined_plan --workspace <run_dir> --events <events_json>"
+      }
+    },
+    {
+      "name": "verify_schemathesis_report_and_reconciliation",
+      "input": "已有按统一测试计划生成的 schemathesis.toml、hooks.py 与离线运行生成的 report.json 和 events.ndjson。请根据退出码、phases 状态/原因、operations 计数、test_cases 及 NDJSON ScenarioFinished 事件判定结果并回填阶段数据。",
+      "assertions": [
+        "Reads exit_code, test_cases (generated, with_failures, errored), phases (status, skip_reason), and operations counts rather than treating with_failures == 0 as passed",
+        "Classifies errored runs (e.g. errored=5, with_failures=0), empty runs (generated=0, exit_code=2), skipped runs, and partial runs without marking them passed, and sets shrinking to unknown when full-pass or NDJSON evidence is missing",
+        "Rejects empty {}, missing/invalid fields (e.g. test_cases=null, invalid NDJSON), count-zero-with-details contradictions, and generated=0 with NDJSON main events as untrusted rather than passed or trustworthy empty runs, while preserving consistent real failures/errors",
+        "Counts non-probe main cases (not is_probe) per phase from NDJSON ScenarioFinished, lists is_probe probes separately (e.g. 3 main cases + 6 probes), and rejects mismatched phase-vs-generated reconciliation as untrustworthy, verified by evals/verify_artifacts.py"
+      ],
+      "artifact_checks": {
+        "script": "evals/verify_artifacts.py",
+        "command": "python3 evals/verify_artifacts.py --case verify_schemathesis_report_and_reconciliation --workspace <run_dir> --report-json <report_json> --report-ndjson <events_ndjson>",
+        "regression_tests": "evals/test_verify_artifacts.py"
+      }
     },
     {
       "name": "preserve_single_op_and_existing_yaml_paths",

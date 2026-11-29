@@ -95,7 +95,7 @@ API 描述：
 ## 6. Generate a multi-operation scenario
 
 ```text
-本提示词用于设计新的多接口场景。必须先取得 OpenAPI、测试目标和可读取的技术设计文档。先检查工作区和用户已给资料，复用能覆盖目标且可读取的设计，接受路径、附件或用户确认的精简设计，格式不限。若没有设计或无法读取，明确索取并列出 references/scenario-patterns.md 的最小清单，停在输入阶段，不交付可供确认的 YAML 草稿或生成 pytest。若 OpenAPI 或测试目标缺失，也先索取。若本次同时规划 Schemathesis 与多接口联合测试，先按第 7 节与 references/case-volume.md 输出同一份统一测试计划再起草（用户只要计划时不生成草稿或配置）。
+本提示词用于设计新的多接口场景。必须先取得 OpenAPI、测试目标和可读取的技术设计文档。先检查工作区和用户已给资料，复用能覆盖目标且可读取的设计，接受路径、附件或用户确认的精简设计，格式不限。若没有设计或无法读取，明确索取并列出 references/scenario-patterns.md 的最小清单，停在输入阶段，不交付可供确认的 YAML 草稿或生成 pytest。若 OpenAPI 或测试目标缺失，也先索取。资料齐全且只要求多接口业务场景 YAML 时，直接按本节起草，不额外附加 Schemathesis 配置或计划；仅当同时开展 Schemathesis 与多接口联合测试时，先按第 7 节与 references/case-volume.md 输出同一份统一测试计划再起草（用户只要计划时不产生任何文件）。
 
 OpenAPI 用于核对操作、字段和响应等接口契约，技术设计用于核对跨步骤的数据依赖、业务规则和状态变化。设计可读但缺关键规则时，列出缺少的内容及具体问题，相关逻辑标为待确认。两者矛盾时，列出技术设计的章节及 OpenAPI 的 operation 定位和各自的约定，请用户裁定，相关逻辑标为待确认。不要自行补预期或选一边作为已确认契约。
 
@@ -112,14 +112,14 @@ OpenAPI 用于核对操作、字段和响应等接口契约，技术设计用于
 ```text
 本提示词用于新一轮联合测试（Schemathesis + 多接口场景）。在生成任何配置文件、YAML 草稿或运行测试前，必须先取得 OpenAPI、可读取的技术设计文档和测试目标。先检查工作区和用户已给资料，复用可读取且覆盖目标的设计；缺任一输入或技术设计不可读取时，停在输入阶段索取（缺设计时给出 references/scenario-patterns.md 的最小清单），不要输出伪造计划、YAML 或 pytest。若设计规则缺失或与 OpenAPI 冲突，列出两处出处与具体问题，相关逻辑标为待确认，不自行补预期。
 
-1. 输出统一测试计划（不为此新增确认步骤；若我只要求输出计划，到此为止，不生成或执行）：
+1. 输出统一测试计划（不为此新增确认步骤；若我只要求输出计划，到此为止，不产生任何配置、YAML 或 pytest 文件）：
    - 范围：列出纳入的接口（method/path 或 operationId）、业务链路、优先级、规则出处、排除项及原因、待确认项。
-   - Schemathesis 规划（参见 references/case-volume.md）：按筛选后的操作和所选阶段列出覆盖目标、适用检查（内置 checks 与自定义 @schemathesis.check）、默认及 [[operations]] 覆盖的 fuzzing 样例预算上限，并按各选中操作有效 max-examples 求和（排除操作计 0；实际生成可少于上限）。分别说明 examples（可使用显式样例及默认响应数据源产生的值，缺显式样例也可能有生成）、coverage（按契约和配置展开，可包含默认未声明 HTTP 方法，无基线时标为待校准）、stateful（仅 OpenAPI 有可用 links 时适用，无可用 links 标明不适用）与失败缩减请求（与主用例单列，确认全通过时为 0）。明确区分预算上限（单轮选中操作有效 max-examples 求和）、失败停止条件（--max-failures）、单次请求时限（--request-timeout，三者不得合并为全局 HTTP 请求上限；若按 max-examples 控量则不配 --max-time，因其会重复 fuzzing 和 stateful 直到耗尽时间）以及运行后回填（由 CLI / --report=json 的 test_cases.generated 与 --report=ndjson 中 ScenarioFinished 按 phase 核对回填），记录选项理由、时间预算及校准假设。
+   - Schemathesis 规划（参见 references/case-volume.md）：按筛选后的操作和所选阶段列出覆盖目标、适用检查（内置 checks 与自定义 @schemathesis.check）、默认及 [[operations]] 覆盖的 fuzzing 样例预算上限，并按各选中操作有效 max-examples 求和（排除操作计 0；实际生成可少于上限）。分别说明 examples（可使用显式样例及默认响应数据源产生的值，缺显式样例也可能有生成）、coverage（按契约和配置展开，可包含默认未声明 HTTP 方法，无基线时标为待校准）、stateful（仅 OpenAPI 有可用 links 时适用，无可用 links 标明不适用）与失败缩减请求（与主用例单列，缺完整成功/对账证据标未知，确认全通过且对账一致时记 0）。明确区分预算上限（单轮选中操作有效 max-examples 求和）、失败停止条件（--max-failures）、单次请求时限（--request-timeout，三者不得合并为全局 HTTP 请求上限；若按 max-examples 控量则不配 --max-time，因其会重复 fuzzing 和 stateful 直到耗尽时间），记录选项理由、时间预算及校准假设。
    - Agent 多接口规划（参见 references/scenario-patterns.md）：复用稳定逻辑 ID、规则出处与必要见证，预估去重用例数（区分同路径参数化与独立分支函数），列出已确认必测逻辑总数 N、待确认（pending）与不适用（not_applicable），保持 100% 已确认必测规则的计划门槛。
 
 2. 按同一份统一测试计划生成并执行（仅限普通契约与业务行为测试，不连接真实生产 API，不做漏洞探测或攻击复现）：
-   - 生成所需的 schemathesis.toml / hooks.py 与 scenarios/<名>.scenario.yaml 草稿，保留逻辑 ID 与见证绑定。
-   - 请我确认 YAML 草稿，确认前不生成 tests/test_scenario_<名>.py。
+   - 把计划选定的阶段与检查落实到生成的 schemathesis.toml（4.34.3 默认开启 stateful 推断，计划排除时必须写 [phases.stateful] enabled = false；检查配置写 [checks] enabled = false 并逐项启用计划内检查，hooks.py 实现真实业务断言）或唯一运行命令行。
+   - 生成 scenarios/<名>.scenario.yaml 草稿并保留逻辑 ID 与见证绑定；请我确认 YAML 草稿，确认前不生成 tests/test_scenario_<名>.py。
    - 单接口 Schemathesis 快跑与已有 YAML/pytest 的直接运行沿用原入口，无需重走新规划门槛。
-   - 运行后按 references/test-report.md 回填实际生成/执行数并输出四项覆盖指标与分析报告。
+   - 运行后联合读取 --report=json 的 exit_code、test_cases（generated/with_failures/errored）、phases（status/skip_reason）和 operations 统计，并用 --report=ndjson 的 ScenarioFinished 按 not is_probe 统计非探针主用例分阶段与 test_cases.generated 对账（探针单列，对账失败标不可采信），按 references/test-report.md 区分通过、错误、未执行、跳过、部分完成，存在 pending 或缺口时不得报总体达标。
 ```

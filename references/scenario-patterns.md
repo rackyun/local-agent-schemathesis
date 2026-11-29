@@ -9,7 +9,7 @@ connections: [agent-prompts, test-report]
 2. 若同时开展 Schemathesis 与多接口联合测试，在生成配置与场景草稿前，先按 [统一测试计划](case-volume.md#统一测试计划) 输出范围、Schemathesis 操作预算/阶段与 Agent 逻辑覆盖/去重用例估算（计划直接作为生成依据，无需新增一次确认；若用户只要计划，输出后停止不生成）。
 3. Agent 输出 `scenarios/<name>.scenario.yaml` 草稿，请用户确认业务分支、操作顺序、传参、断言和清理。用户修改后重新确认。用户确认当前草稿后，再生成 `tests/test_scenario_<name>.py`。
 
-输入规则用于生成新场景与联合测试计划。已有 YAML 保留原有结构和用法，已生成的 pytest 仍可直接运行。Schemathesis 单接口测试照原流程运行。
+输入规则用于生成新场景与联合测试计划。资料齐全且仅要求多接口业务场景 YAML 时，不额外生成 Schemathesis 配置或计划。已有 YAML 保留原有结构和用法，已生成的 pytest 仍可直接运行。Schemathesis 单接口测试照原流程运行。
 
 ## 技术设计清单
 
