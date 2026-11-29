@@ -1892,3 +1892,71 @@ def test_html_report_leaves_over_limit_diagnostics_in_evidence(tmp_path, prefix)
     assert "dummy-limit-token" not in html
     assert 'href="evidence/pytest.log"' in html
     assert log.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("mode", ["single", "scenario", "combined"])
+def test_report_dashboard_displays_only_supported_counts(tmp_path, mode):
+    run = tmp_path / generate_run_id()
+    evidence = run / "evidence"
+    evidence.mkdir(parents=True)
+    if mode != "scenario":
+        report = {
+            "exit_code": 0, "test_cases": {"generated": 3, "with_failures": 0, "errored": 0},
+            "operations": {"selected": 1, "tested": 1, "errored": 0, "skipped": 0},
+            "phases": {
+                phase: {"status": "success" if phase in {"examples", "coverage"} else "skip"}
+                for phase in ("examples", "coverage", "fuzzing", "stateful")
+            },
+        }
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        events = [
+            {"ScenarioFinished": {"phase": phase, "recorder": {"label": "GET /orders", "cases": cases}}}
+            for phase, cases in (
+                ("examples", {"a": {"is_probe": False}, "probe": {"is_probe": True}}),
+                ("coverage", {"b": {"is_probe": False}, "c": {"is_probe": False}}),
+            )
+        ]
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    if mode != "single":
+        (evidence / "junit.xml").write_text('<testsuite tests="3"/>', encoding="utf-8")
+        (evidence / "pytest.log").write_text("Order lookup passed", encoding="utf-8")
+        (evidence / "scenario-coverage.json").write_text(json.dumps({
+            "required_total": 8, "planned": 8, "generated": 7, "executed": 0,
+        }), encoding="utf-8")
+
+    def render():
+        return render_report(run, mode=mode, planned_phases={"examples", "coverage"}).read_text(encoding="utf-8")
+
+    html = render()
+    assert 'href="#evidence"' in html
+    assert ('id="phase-chart"' in html) == (mode != "scenario")
+    assert ('id="coverage-chart"' in html) == (mode != "single")
+    if mode != "scenario":
+        assert 'value="1" max="2"' in html
+        assert 'value="2" max="2"' in html
+        assert 'value="0" max="2"' in html
+        assert "探针请求（单列）：1" in html
+        only_probe = {"ScenarioFinished": {"phase": "examples", "recorder": {"cases": {"probe": {"is_probe": True}}}}}
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, (only_probe, events[1]))), encoding="utf-8")
+        report["test_cases"]["generated"] = 2
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        assert '<span>examples</span><strong>0</strong>' in render()
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        assert "evidence/events.ndjson" in verify_html_report_bundle(run)["links"]
+        report["test_cases"]["generated"] = 4
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        untrusted = render()
+        assert 'id="phase-chart"' not in untrusted
+        assert "阶段数据无法对账" in untrusted
+    if mode != "single":
+        assert 'value="7" max="8"' in html and 'value="0" max="8"' in html
+        assert "7/8（87.5%）" in html and "0/8（0.0%）" in html
+        assert "计数未知" in html
+        assert '<summary>Pytest 日志（已脱敏）</summary>' in html
+        for coverage, text in (
+            ({"planned": 7}, "7（分母未知）"), ({"required_total": 0, "planned": 0}, "0/0（N/A）"),
+        ):
+            (evidence / "scenario-coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
+            updated = render()
+            assert text in updated
+            assert 'id="coverage-chart"' not in updated

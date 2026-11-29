@@ -365,6 +365,7 @@ def reconcile_schemathesis_report(
             continue
         saw_scenario_finished = True
         phase = sf["phase"]
+        main_by_phase.setdefault(phase, 0)
         label = rec.get("label") if isinstance(rec.get("label"), str) else "<unknown>"
         for case in rec["cases"].values():
             if not isinstance(case, dict):
@@ -374,7 +375,7 @@ def reconcile_schemathesis_report(
             if case.get("is_probe") is True:
                 probes_total += 1
             else:
-                main_by_phase[phase] = main_by_phase.get(phase, 0) + 1
+                main_by_phase[phase] += 1
                 main_by_op[(phase, label)] = main_by_op.get((phase, label), 0) + 1
 
     main_total = sum(main_by_phase.values())
@@ -742,13 +743,18 @@ def verify_html_report_bundle(
             raise ArtifactValidationError("Unredacted credential found in index.html")
 
     hrefs = re.findall(r'<a\s+[^>]*href="([^"]+)"', html_text)
+    fragment_targets = set(re.findall(r'<[a-z][^>]*\sid="([^"]+)"', html_text))
     for href in hrefs:
+        if href.startswith("#"):
+            if href[1:] not in fragment_targets:
+                raise ArtifactValidationError(f"Broken section link in index.html: {href}")
+            continue
         if href.startswith(("/", "http://", "https://")) or ".." in Path(href).parts:
             raise ArtifactValidationError(f"Non-relative or escaping link in index.html: {href}")
         if not (run_dir / href).is_file():
             raise ArtifactValidationError(f"Broken relative link in index.html: {href}")
 
-    return {"run_id": run_dir.name, "index_html": str(index_file), "links": hrefs}
+    return {"run_id": run_dir.name, "index_html": str(index_file), "links": [href for href in hrefs if not href.startswith("#")]}
 
 
 def main(argv: list[str] | None = None) -> int:

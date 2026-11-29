@@ -348,6 +348,32 @@ def _render_badge(status_key: str, custom_label: str | None = None) -> str:
     return f'<span class="badge badge-{cls}">{esc(label)}</span>'
 
 
+_PHASE_NAMES = ("examples", "coverage", "fuzzing", "stateful")
+_COVERAGE_LABELS = (("planned", "计划"), ("generated", "已生成"), ("executed", "已执行"), ("passed", "已通过"))
+
+
+def _chart_row(label: str, text: str, value: int | None, maximum: int) -> str:
+    bar = (
+        f'<progress aria-hidden="true" value="{value}" max="{maximum}"></progress>'
+        if value is not None else ""
+    )
+    return f'<li><div><span>{esc(label)}</span><strong>{esc(text)}</strong></div>{bar}</li>'
+
+
+def _coverage_measure(value: Any, total: int | None) -> tuple[str, int | None]:
+    if value is None:
+        return "计数未知", None
+    if type(value) is not int or value < 0:
+        return "计数无效", None
+    if total is None:
+        return f"{value}（分母未知）", None
+    if total == 0:
+        return f"{value}/0（N/A）", None
+    if value > total:
+        return f"{value}/{total}（计数超出分母）", None
+    return f"{value}/{total}（{value / total:.1%}）", value
+
+
 def render_report(
     run_dir: Path,
     *,
@@ -483,9 +509,64 @@ def render_report(
         if not pytest_log_path.is_file():
             missing_notes.append("evidence/pytest.log（未提供原始运行日志）")
 
+    nav = []
+    metrics = []
+    charts = []
+    phase_counts = dict.fromkeys(_PHASE_NAMES)
+    if st_summary is not None:
+        nav.append('<a href="#schemathesis-results">Schemathesis 明细</a>')
+        stages = report_json.get("phases") if isinstance(report_json, dict) else None
+        can_chart = st_summary["trustworthy"] and st_summary["reconciled"] and not ndjson_missing
+        if can_chart:
+            counts = st_summary["main_cases_by_phase"]
+            for phase in _PHASE_NAMES:
+                zero_confirmed = phase in stages and (st_summary["main_cases_total"] == 0 or stages[phase]["status"] == "skip")
+                phase_counts[phase] = counts.get(phase, 0 if zero_confirmed else None)
+            metrics.extend((
+                ("非探针主用例", st_summary["main_cases_total"]),
+                ("探针请求", st_summary["probes_total"]),
+            ))
+            scale = max(1, *counts.values()) if counts else 1
+            rows = "".join(
+                _chart_row(phase, str(count) if count is not None else "未知", count, scale)
+                for phase, count in phase_counts.items()
+            )
+            charts.append(
+                f'<section class="card" id="phase-chart"><h2>各阶段主用例</h2>'
+                f'<p class="muted">非探针计数 · 同一尺度 0–{scale}</p><ul class="chart">{rows}</ul></section>'
+            )
+        else:
+            charts.append('<section class="card"><h2>各阶段主用例</h2>'
+                          '<p>阶段数据无法对账，请查看证据与阶段明细。</p></section>')
+
+    coverage = {}
+    if py_status is not None or pytest_log_text is not None:
+        nav.append('<a href="#scenario-results">场景覆盖与 Pytest</a>')
+        if junit_info and junit_info["present"]:
+            metrics.append(("Pytest 用例", junit_info["tests"]))
+            metrics.append(("Pytest 失败 / 错误", f"{junit_info['failures']} / {junit_info['errors']}"))
+        if isinstance(cov_json, dict):
+            total, denominator_note = _extract_required_total(cov_json)
+            coverage = {key: _coverage_measure(cov_json.get(key), total) for key, _ in _COVERAGE_LABELS}
+            has_bars = any(value is not None for _, value in coverage.values())
+            rows = "".join(_chart_row(label, *coverage[key], total or 1) for key, label in _COVERAGE_LABELS)
+            chart_id = ' id="coverage-chart"' if has_bars else ""
+            charts.append(
+                f'<section class="card"{chart_id}><h2>Agent 场景覆盖</h2>'
+                f'<p class="muted">{esc(denominator_note)}</p><ul class="chart">{rows}</ul></section>'
+            )
+        else:
+            charts.append('<section class="card"><h2>Agent 场景覆盖</h2>'
+                          '<p>缺少可读取的覆盖计数，请查看本轮证据。</p></section>')
+
+    nav.append('<a href="#evidence">本轮证据</a>')
+    metrics_html = "".join(f'<div><dt>{esc(label)}</dt><dd>{esc(value)}</dd></div>' for label, value in metrics)
+    needs_attention = overall_key in {"untrusted", "errored", "partial", "missing"}
+    mode_label = {"single": "单接口", "scenario": "多接口场景", "combined": "联合测试"}.get(mode, mode)
+
     # Build HTML sections
     parts: list[str] = []
-    report_title = title or f"API 测试分析报告 ({run_id})"
+    report_title = title or "API 测试分析报告"
     parts.append(
         f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -494,13 +575,31 @@ def render_report(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{esc(report_title)}</title>
 <style>
-  :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --border:#e2e8f0;
-           --ok:#166534; --ok-bg:#dcfce7; --warn:#92400e; --warn-bg:#fef3c7; --err:#991b1b; --err-bg:#fee2e2; --link:#1d4ed8; }}
+  :root {{ --bg:#eef3f8; --card:#ffffff; --fg:#0f172a; --muted:#475569; --border:#e2e8f0;
+           --ok:#166534; --ok-bg:#dcfce7; --warn:#92400e; --warn-bg:#fef3c7; --err:#991b1b; --err-bg:#fee2e2; --link:#1455a3; --chart:#165e83; }}
   * {{ box-sizing: border-box; }}
   body {{ overflow-wrap:anywhere; margin:0; padding:24px; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
   .container {{ max-width:1080px; margin:0 auto; }}
-  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px 20px; margin-bottom:16px; }}
-  h1 {{ margin:0 0 8px; font-size:22px; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:14px; padding:20px 24px; margin-bottom:16px; }}
+  h1 {{ margin:0 0 12px; font-size:clamp(22px, 4vw, 32px); line-height:1.3; }}
+  .hero {{ border-top:5px solid var(--chart); }}
+  .dashboard {{ display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(100%, 340px), 1fr)); }}
+  .metrics {{ display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(100%, 126px),1fr)); margin:18px 0 12px; }}
+  .metrics > div {{ background:var(--bg); padding:8px 12px; border-radius:8px; }}
+  .metrics dt {{ color:var(--muted); }}
+  .metrics dd {{ margin:0; font-weight:700; font-size:22px; font-variant-numeric:tabular-nums; }}
+  nav {{ display:flex; gap:8px 16px; flex-wrap:wrap; padding-top:8px; }}
+  nav a {{ padding:4px 0; }}
+  .notice {{ background:var(--warn-bg); color:var(--warn); border-left:4px solid currentColor; padding:8px 12px; }}
+  .chart {{ list-style:none; padding:0; margin:0; }}
+  .chart li {{ margin:10px 0; }}
+  .chart li > div {{ display:flex; justify-content:space-between; gap:8px; }}
+  .chart strong {{ font-variant-numeric:tabular-nums; text-align:right; }}
+  progress {{ display:block; width:100%; height:14px; accent-color:var(--chart); }}
+  summary {{ cursor:pointer; font-weight:600; padding:8px 0; }}
+  a:focus-visible, summary:focus-visible {{ outline:2px solid var(--link); outline-offset:3px; }}
+  :target {{ scroll-margin-top:12px; }}
+
   h2 {{ margin:0 0 12px; font-size:16px; border-bottom:1px solid var(--border); padding-bottom:6px; }}
   .meta {{ color:var(--muted); font-size:13px; display:flex; flex-wrap:wrap; gap:16px; }}
   .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }}
@@ -521,7 +620,8 @@ def render_report(
   .log > .diagnostic-text {{ display:block; }}
   @media (max-width:600px) {{
     body {{ padding:8px; }}
-    .card, th, td {{ padding:6px; }}
+    .card {{ padding:14px 12px; }}
+    th, td {{ padding:6px; }}
     .fields {{ padding-left:5px; }}
     .diagnostic-list {{ padding-inline-start:14px; }}
   }}
@@ -532,18 +632,22 @@ def render_report(
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="card">
+<main class="container">
+  <header class="card hero">
     <h1>{esc(report_title)} {_render_badge(overall_key)}</h1>
     <div class="meta">
       <span><strong>Run ID:</strong> <code>{esc(run_id)}</code></span>
-      <span><strong>模式:</strong> {esc(mode)}</span>
+      <span><strong>模式:</strong> {esc(mode_label)} <code>{esc(mode)}</code></span>
       <span><strong>生成时间:</strong> {esc(generated_at)}</span>
       <span><strong>计划阶段:</strong> {esc(", ".join(sorted(planned_phases)) or "无")}</span>
       {f'<span><strong>max-examples:</strong> {esc(max_examples)}</span>' if max_examples else ''}
       {''.join(track_badges)}
     </div>
-  </div>"""
+    {f'<dl class="metrics">{metrics_html}</dl>' if metrics_html else ''}
+    {'<p class="notice">本轮有需关注的结果，请查看下方轨道明细与证据。</p>' if needs_attention else ''}
+    <nav aria-label="报告章节">{''.join(nav)}</nav>
+  </header>
+  <div class="dashboard">{''.join(charts)}</div>"""
     )
 
     # Deliverable links & missing evidence
@@ -556,14 +660,12 @@ def render_report(
         if missing_notes
         else '<li class="muted">无缺失预期产物</li>'
     )
-    parts.append(
-        f"""  <div class="card">
+    evidence_section = f"""  <section class="card" id="evidence">
     <h2>本轮产物与证据导航（相对路径）</h2>
     <ul>{links_html}</ul>
     <p class="muted" style="margin:10px 0 4px;"><strong>缺失或未生成项：</strong></p>
     <ul>{missing_html}</ul>
-  </div>"""
-    )
+  </section>"""
 
     # Schemathesis section
     if st_summary is not None:
@@ -572,11 +674,11 @@ def render_report(
         if not isinstance(ops_dict, dict):
             ops_dict = {}
         phase_rows = []
-        for ph in ("examples", "coverage", "fuzzing", "stateful"):
+        for ph in _PHASE_NAMES:
             ph_info = phases_dict.get(ph, {}) if isinstance(phases_dict, dict) else {}
             ph_status = ph_info.get("status", "缺失") if isinstance(ph_info, dict) else "缺失"
             skip_reason = ph_info.get("skip_reason") if isinstance(ph_info, dict) else None
-            main_cnt = st_summary["main_cases_by_phase"].get(ph, 0)
+            main_cnt = phase_counts[ph] if phase_counts[ph] is not None else "未知"
             phase_rows.append(
                 f"<tr><td><code>{esc(ph)}</code></td><td>{_render_diagnostic(ph_status)}</td>"
                 f"<td>{_render_diagnostic(skip_reason or '—')}</td><td>{esc(main_cnt)}</td></tr>"
@@ -596,13 +698,13 @@ def render_report(
             failures_html = '<p class="muted">无结构化失败或错误明细</p>'
 
         parts.append(
-            f"""  <div class="card">
+            f"""  <section class="card" id="schemathesis-results">
     <h2>Schemathesis 契约与模糊测试判定 {_render_badge(st_summary['status'])}</h2>
     <table>
       <tr><th>指标</th><th>值</th><th>说明</th></tr>
       <tr><td>退出码 (exit_code)</td><td><code>{_render_diagnostic(st_summary['exit_code'])}</code></td><td>状态以已核对证据为准（不单凭退出码判定）</td></tr>
-      <tr><td>可信与对账</td><td>trustworthy={esc(st_summary['trustworthy'])}, reconciled={esc(st_summary['reconciled'])}</td><td>非探针合计 {esc(st_summary['main_cases_total'])} vs JSON generated {esc(st_summary['generated'])}</td></tr>
-      <tr><td>主用例 / 失败 / 错误</td><td>generated={esc(st_summary['generated'])}, with_failures={esc(st_summary['with_failures'])}, errored={esc(st_summary['errored'])}</td><td>探针请求（单列）：{esc(st_summary['probes_total'])}</td></tr>
+      <tr><td>可信与对账</td><td>trustworthy={esc(st_summary['trustworthy'])}, reconciled={esc(st_summary['reconciled'])}</td><td>非探针合计 {esc(st_summary['main_cases_total'] if can_chart else '未知')} vs JSON generated {esc(st_summary['generated'])}</td></tr>
+      <tr><td>主用例 / 失败 / 错误</td><td>generated={esc(st_summary['generated'])}, with_failures={esc(st_summary['with_failures'])}, errored={esc(st_summary['errored'])}</td><td>探针请求（单列）：{esc(st_summary['probes_total'] if can_chart else '未知')}</td></tr>
       <tr><td>操作覆盖</td><td>selected={_render_diagnostic(ops_dict.get('selected'))}, tested={_render_diagnostic(ops_dict.get('tested'))}, errored={_render_diagnostic(ops_dict.get('errored'))}, skipped={_render_diagnostic(ops_dict.get('skipped'))}</td><td>跳过原因：{_render_diagnostic(st_summary['skip_reasons'] or '无')}</td></tr>
       <tr><td>失败缩减（shrinking）</td><td><code>{esc(st_summary['shrinking'])}</code></td><td>仅在完整通过且对账一致时记 0，其余为 unknown</td></tr>
     </table>
@@ -612,9 +714,8 @@ def render_report(
     </table>
     <p style="margin:10px 0 4px;"><strong>证据核验问题：</strong></p>
     <ul>{issues_html}</ul>
-    <p style="margin:10px 0 4px;"><strong>失败与错误明细（已脱敏）：</strong></p>
-    {failures_html}
-  </div>"""
+    <details><summary>失败与错误明细（已脱敏）</summary>{failures_html}</details>
+  </section>"""
         )
 
     # Pytest / Multi-operation section
@@ -638,25 +739,10 @@ def render_report(
 
         cov_html = ""
         if isinstance(cov_json, dict):
-            n_val, den_note = _extract_required_total(cov_json)
             raw_gaps = cov_json.get("gaps")
             cov_rows = []
-            for label_key, title_zh in (
-                ("planned", "计划"),
-                ("generated", "已生成"),
-                ("executed", "已执行"),
-                ("passed", "已通过"),
-            ):
-                cnt = cov_json.get(label_key, 0)
-                if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt < 0:
-                    ratio_cell = "计数无效"
-                elif n_val is None:
-                    ratio_cell = f"{cnt}（分母未知）"
-                elif n_val == 0:
-                    ratio_cell = f"{cnt}/0（N/A）"
-                else:
-                    pct = f"{(cnt / n_val) * 100:.1f}%"
-                    ratio_cell = f"{cnt}/{n_val}（{pct}）"
+            for label_key, title_zh in _COVERAGE_LABELS:
+                ratio_cell, _ = coverage[label_key]
                 if isinstance(raw_gaps, dict):
                     gaps_list = raw_gaps.get(label_key, [])
                 elif isinstance(raw_gaps, list) and label_key in {"generated", "executed", "passed"}:
@@ -668,7 +754,7 @@ def render_report(
                     f"<td>{_render_diagnostic(gaps_list if gaps_list else '无')}</td></tr>"
                 )
             cov_html = (
-                f"<p><strong>场景逻辑覆盖（{esc(den_note)}）：</strong></p>"
+                f"<p><strong>场景逻辑覆盖（{esc(denominator_note)}）：</strong></p>"
                 f"<table><tr><th>阶段</th><th>数量与比例</th><th>缺口逻辑 ID</th></tr>{''.join(cov_rows)}</table>"
                 f"<div><strong>待确认 (pending)</strong> {_render_diagnostic(cov_json.get('pending') or '无')}</div>"
                 f"<div><strong>不适用 (not_applicable)</strong> {_render_diagnostic(cov_json.get('not_applicable') or '无')}</div>"
@@ -677,21 +763,22 @@ def render_report(
             cov_html = f"<p class='badge badge-err'>{esc(cov_err)}</p>"
 
         log_html = (
-            f'<h3>Pytest 日志（已脱敏）</h3><div class="log">{_render_diagnostic_text(pytest_log_text, 0)}</div>'
+            f'<details><summary>Pytest 日志（已脱敏）</summary>'
+            f'<div class="log">{_render_diagnostic_text(pytest_log_text, 0)}</div></details>'
             if pytest_log_text else ""
         )
 
         parts.append(
-            f"""  <div class="card">
+            f"""  <section class="card" id="scenario-results">
     <h2>多接口 pytest 场景结果</h2>
     <p><strong>执行摘要：</strong> {esc(junit_summary)}</p>
     {f'<table><tr><th>用例</th><th>结果</th><th>耗时</th><th>详情（已脱敏）</th></tr>{"".join(tc_rows)}</table>' if tc_rows else ''}
     {cov_html}
     {log_html}
-  </div>"""
+  </section>"""
         )
 
-    parts.append("</div>\n</body>\n</html>\n")
+    parts.extend((evidence_section, "</main>\n</body>\n</html>\n"))
     out_file = run_dir / "index.html"
     out_file.write_text("\n".join(parts), encoding="utf-8")
     return out_file

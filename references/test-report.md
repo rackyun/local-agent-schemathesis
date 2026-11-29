@@ -16,6 +16,7 @@ connections: [case-volume, agent-prompts, ci-examples]
   - `test-reports/<run-id>/index.html`：主分析报告入口（中文或项目语言，内联样式、无外部链接/CDN 依赖、对日志和响应执行 HTML 转义并隐藏 `Authorization` / 令牌等凭证）。
   - `test-reports/<run-id>/schemathesis/index.html`：Schemathesis 原生 HTML 报告（`--report-html-path="test-reports/${RUN_ID}/schemathesis"`）。
   - `test-reports/<run-id>/evidence/`：本轮结构化证据（`report.json`、`events.ndjson`、`test_regression.py`、`junit.xml`、`pytest.log`、`scenario-coverage.json` 等）。
+- **仪表盘**：页首汇总测试状态、模式和有证据的关键计数，可跳到两路明细与本轮证据。Schemathesis 在阶段事件可对账时用共同尺度比较非探针主用例，探针单列。Agent 覆盖图沿用固定分母，条形图直接标注计数和比例。未知计数、未知分母及零分母各自标示。长日志和失败详情可展开查看。
 - **可读明细**：主报告将失败和错误分组，以字段和列表展开请求、响应及覆盖数据。日志和诊断详情中的 JSON 对象、数组按字段和列表展开，保留片段前后的普通文本及换行。超出处理范围的内容可从本轮证据查阅。原始 JSON、NDJSON 和日志可从本轮证据链接查阅。
 - **链接与缺失处理**：`index.html` 只使用相对路径（如 `schemathesis/index.html`、`evidence/report.json`）链接本轮实际存在且适合交付的文件，复制或打包整个 `test-reports/<run-id>/` 后相对链接保持有效；即使正常测试失败、空跑或出错，仍须按现有证据生成 `index.html` 并如实标记缺失证据。
 - **边界约束**：只做计划（plan-only）时不创建 `test-reports/` 目录或任何新产物。历史报告留在原处，离线核验时在观察记录的 `allowed_input_files` 中逐个声明其相对路径。手写 `tests/test_scenario_*.py` 等源文件留在原位。
