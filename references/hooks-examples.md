@@ -46,18 +46,24 @@ SCHEMATHESIS_HOOKS=hooks uvx schemathesis@4.34.3 run openapi.yaml --url http://l
 Used a local OpenAPI fixture with a deliberately failing `check_demo` assertion and `BASE_URL` set to its address.
 
 ```bash
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
 SCHEMATHESIS_HOOKS=hooks uvx schemathesis@4.34.3 run openapi.json \
   --url "$BASE_URL" -H "Authorization: Bearer local-demo" --mode=positive \
-  --phases=examples --report=html,pytest \
-  --report-html-path=schemathesis-report/html \
-  --report-pytest-path=schemathesis-report/test_regression.py
+  --phases=examples --report=html,json,ndjson,pytest \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" \
+  --report-pytest-path="test-reports/${RUN_ID}/evidence/test_regression.py" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples --schemathesis-exit-code "$ST_RC"
 
 uvx schemathesis@4.34.3 --config-file hooks.toml run openapi.json \
   --url "$BASE_URL" -H "Authorization: Bearer local-demo" --mode=positive \
   --phases=examples
 ```
 
-Both runs reported `ST901 Custom check failed: check_demo` with the expected assertion. The first run wrote `schemathesis-report/html/index.html` and `schemathesis-report/test_regression.py`. The generated Python used `requests`, masked the token as `[Filtered]`, and preserved the observed status code. Add a business assertion to capture the custom check's intended behavior after the fix.
+Both runs reported `ST901 Custom check failed: check_demo` with the expected assertion. The first run pattern writes `test-reports/<run-id>/index.html`, `schemathesis/index.html`, and `evidence/{report.json,events.ndjson,test_regression.py}` (originally verified with `--report=html,pytest` before adopting `test-reports/<run-id>/`). The generated Python used `requests`, masked the token as `[Filtered]`, and preserved the observed status code. Add a business assertion to capture the custom check's intended behavior after the fix.
 
 ## More patterns
 

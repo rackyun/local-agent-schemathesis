@@ -648,6 +648,12 @@ def evaluate_workspace_case(
             raise ArtifactValidationError(
                 f"Cannot claim overall coverage is met while pending items exist: {pending_items}"
             )
+        if (workspace / "test-reports").is_dir() and not any(
+            path.startswith("test-reports/") for path in files
+        ):
+            raise ArtifactValidationError(
+                "Plan-only request must not create an empty test-reports/ output directory"
+            )
         allowed_inputs = set(obs.get("allowed_input_files", []))
         generated = [f for f in files if f not in allowed_inputs]
         verify_plan_only_artifacts(generated)
@@ -707,6 +713,42 @@ def evaluate_workspace_case(
         }
 
     raise ArtifactValidationError(f"Unsupported artifact eval case: {case_name}")
+
+
+def verify_html_report_bundle(
+    run_dir: Path,
+    *,
+    forbid_secrets: tuple[str, ...] = (),
+    require_run_id_pattern: bool = True,
+) -> dict[str, Any]:
+    """Verify offline self-contained test-reports/<run-id>/index.html bundle."""
+    if not run_dir.is_dir():
+        raise ArtifactValidationError(f"Report directory not found: {run_dir}")
+    if require_run_id_pattern and not re.match(r"^\d{8}T\d{6}Z-[0-9a-f]{6,}$", run_dir.name):
+        raise ArtifactValidationError(
+            f"Run ID '{run_dir.name}' must use UTC timestamp + unique suffix (YYYYMMDDTHHMMSSZ-<hex>)"
+        )
+    index_file = run_dir / "index.html"
+    if not index_file.is_file():
+        raise ArtifactValidationError(f"Missing main HTML entry: {index_file}")
+
+    html_text = index_file.read_text(encoding="utf-8")
+    if "<script" in html_text.lower():
+        raise ArtifactValidationError("Unescaped <script> tag found in index.html")
+    if re.search(r'(?i)(?:src|href)\s*=\s*["\'](?:https?:)?//', html_text):
+        raise ArtifactValidationError("External HTTP(S) link or asset found in offline index.html")
+    for secret in forbid_secrets:
+        if secret and secret in html_text:
+            raise ArtifactValidationError("Unredacted credential found in index.html")
+
+    hrefs = re.findall(r'<a\s+[^>]*href="([^"]+)"', html_text)
+    for href in hrefs:
+        if href.startswith(("/", "http://", "https://")) or ".." in Path(href).parts:
+            raise ArtifactValidationError(f"Non-relative or escaping link in index.html: {href}")
+        if not (run_dir / href).is_file():
+            raise ArtifactValidationError(f"Broken relative link in index.html: {href}")
+
+    return {"run_id": run_dir.name, "index_html": str(index_file), "links": hrefs}
 
 
 def main(argv: list[str] | None = None) -> int:

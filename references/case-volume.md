@@ -91,7 +91,7 @@ uvx schemathesis@4.34.3 --config-file verify.toml run openapi.json \
 新一轮联合测试（Schemathesis 契约/模糊测试 + Agent 多接口场景）在生成配置或用例前，必须先根据 **OpenAPI、可读技术设计文档和测试目标** 输出同一份测试计划，再以此为依据生成并执行。
 
 - **输入与待确认处理**：缺 OpenAPI、可读技术设计或测试目标时先补输入并停在输入阶段；规则缺失或与 OpenAPI 冲突时列出出处和问题，受影响逻辑标为待确认，不猜测预期。
-- **不新增确认门槛**：统一计划先输出并直接作为生成依据，无需为此新增一次用户确认；若用户明确**只要计划**，输出后即停止，不生成配置、YAML 或 pytest。
+- **不新增确认门槛**：统一计划先输出并直接作为生成依据，无需为此新增一次用户确认；若用户明确**只要计划**，输出后即停止，不生成配置、YAML 或 pytest，也不创建 `test-reports/` 目录。
 - **既有入口保持不变**：单接口 Schemathesis 快跑、以及已确认的 `scenarios/<name>.scenario.yaml` 与 `tests/test_scenario_<name>.py` 执行入口保持原流程；多接口生成仍保留「YAML 经用户确认后才生成 pytest」和「100% 已确认必测规则计划覆盖」门槛。
 
 ### 计划必备内容
@@ -196,9 +196,19 @@ def check_order_id_echo(ctx, response, case):
 
 ```bash
 # 不再额外传 --phases 或 --checks，配置自身即禁用 stateful 并仅启用计划内检查
+# 输出写入本轮唯一 test-reports/<run-id>/ 目录，联合测试与 pytest 共用同一 RUN_ID
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
 uvx schemathesis@4.34.3 --config-file schemathesis.toml run openapi.json \
   --url "$API_BASE_URL" --mode=all --seed=1 --workers=1 \
-  --report=json,ndjson --report-json-path=report.json --report-ndjson-path=events.ndjson
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC"
+(exit "$ST_RC")
 ```
 
 - **各阶段与缩减明细（计划口径 vs 4.34.3 本地模拟校准回填）**：

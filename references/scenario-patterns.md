@@ -285,13 +285,28 @@ def test_get_deleted_order(orders_api, quantity):
 
 ## 运行与鉴权
 
-在测试环境设置 `API_BASE_URL` 和 `API_TOKEN`，令牌从环境传入。pytest 使用 `requests` 执行已确认的场景。Schemathesis 4.34.3 继续用 fuzzing 生成单操作用例，OpenAPI 含可用 links 时也可运行 stateful。
+在测试环境设置 `API_BASE_URL` 和 `API_TOKEN`，令牌从环境传入。手写/生成的 `tests/test_scenario_*.py` 保留在原位不移动；实际执行时使用唯一的 `RUN_ID` 将 JUnit XML、日志和 Schemathesis 证据写入 `test-reports/<run-id>/` 并渲染可离线打开的 `test-reports/<run-id>/index.html`（联合测试共用同一 `RUN_ID`）。
 
 ```bash
-pytest -q tests/test_scenario_create_then_get_order.py
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+mkdir -p "test-reports/${RUN_ID}/evidence"
 
+PY_RC=0
+pytest -q tests/test_scenario_create_then_get_order.py \
+  --junitxml="test-reports/${RUN_ID}/evidence/junit.xml" > "test-reports/${RUN_ID}/evidence/pytest.log" 2>&1 || PY_RC=$?
+
+ST_RC=0
 uvx schemathesis@4.34.3 run openapi.yaml --url "$API_BASE_URL" \
-  -H "Authorization: Bearer ${API_TOKEN}" --phases=fuzzing,stateful
+  -H "Authorization: Bearer ${API_TOKEN}" --phases=fuzzing,stateful \
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode combined --planned-phases fuzzing,stateful \
+  --schemathesis-exit-code "$ST_RC" --pytest-exit-code "$PY_RC"
+(exit $(( PY_RC != 0 ? PY_RC : ST_RC )))
 ```
 
 Schemathesis 保存的 crash 文件会把 Authorization 写成 `[Filtered]`。用 `replay` 重放已保存的 crash 文件时，重传原测试的凭证。

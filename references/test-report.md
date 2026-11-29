@@ -5,7 +5,51 @@ connections: [case-volume, agent-prompts, ci-examples]
 
 # Test Analysis Report
 
-测试完成后，本地 Agent **必须**输出一份结构化分析报告。不要只丢原始日志。
+测试完成后，本地 Agent **必须**输出一份可离线打开的结构化 HTML 分析报告（[统一目录规范](#统一-html-报告目录与渲染规范)），不要只丢原始日志。
+
+## 统一 HTML 报告目录与渲染规范
+
+每次实际执行测试（单接口 Schemathesis、多接口 pytest 场景、联合测试），均在**被测项目根目录**创建本轮唯一目录 `test-reports/<run-id>/`（联合测试共用同一个 `<run-id>`）：
+
+- **Run ID 生成**：推荐使用可读 UTC 时间戳加唯一后缀（如 `20261129T025200Z-a1b2c3`，可由 `python3 scripts/render_report.py --new-run-id` 生成），确保连续或并发执行互不覆盖。
+- **目录布局**：
+  - `test-reports/<run-id>/index.html`：主分析报告入口（中文或项目语言，内联样式、无外部链接/CDN 依赖、对日志和响应执行 HTML 转义并隐藏 `Authorization` / 令牌等凭证）。
+  - `test-reports/<run-id>/schemathesis/index.html`：Schemathesis 原生 HTML 报告（`--report-html-path="test-reports/${RUN_ID}/schemathesis"`）。
+  - `test-reports/<run-id>/evidence/`：本轮结构化证据（`report.json`、`events.ndjson`、`test_regression.py`、`junit.xml`、`pytest.log`、`scenario-coverage.json` 等）。
+- **链接与缺失处理**：`index.html` 只使用相对路径（如 `schemathesis/index.html`、`evidence/report.json`）链接本轮实际存在且适合交付的文件，复制或打包整个 `test-reports/<run-id>/` 后相对链接保持有效；即使正常测试失败、空跑或出错，仍须按现有证据生成 `index.html` 并如实标记缺失证据。
+- **边界约束**：只做计划（plan-only）时不创建 `test-reports/` 目录或任何新产物。历史报告留在原处，离线核验时在观察记录的 `allowed_input_files` 中逐个声明其相对路径。手写 `tests/test_scenario_*.py` 等源文件留在原位。
+- **联合判定**：页首取两路证据中较严重的状态。优先级从高到低为不可采信、错误、缺失、部分完成、未执行、跳过、通过。页首也列出各路状态，缺失文件另列。退出码作为原始证据展示。
+
+```bash
+# 1. 单接口 Schemathesis（先获取 RUN_ID，再写报告并渲染 index.html）
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
+uvx schemathesis@4.34.3 run openapi.yaml --url "$API_BASE_URL" \
+  --phases=examples,coverage,fuzzing --max-examples=50 \
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC" --max-examples 50
+(exit "$ST_RC")
+
+# 2. 多接口 pytest 场景（手写测试保留原位，证据落 evidence/）
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+mkdir -p "test-reports/${RUN_ID}/evidence"
+PY_RC=0
+pytest -q tests/test_scenario_create_then_get_order.py \
+  --junitxml="test-reports/${RUN_ID}/evidence/junit.xml" > "test-reports/${RUN_ID}/evidence/pytest.log" 2>&1 || PY_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode scenario --pytest-exit-code "$PY_RC"
+(exit "$PY_RC")
+
+# 3. 联合测试（共用同一个 RUN_ID，汇总渲染同一份 index.html）
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode combined --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC" --pytest-exit-code "$PY_RC"
+```
 
 ## 必须包含的章节
 
@@ -98,6 +142,20 @@ Schemathesis 4.34.3 报告禁止仅凭 `with_failures == 0` 判为通过。请�
 **场景名**：create_then_get_order
 
 从确认草稿冻结去重后的已确认必测逻辑 ID 集合，令其数量为 N。待确认和不适用分别列出，不计入 N；确认范围有变更时另记基线。无论生成或执行时遗漏多少项，分母都用同一个 N。每列覆盖率 = 满足该列条件的逻辑 ID 数 ÷ N × 100%；N 为 0 时写 N/A。
+
+在 `evidence/scenario-coverage.json` 中用非负整数 `required_total` 记录固定分母，生成后和执行后更新四个计数时沿用同一分母。明确记录 `required_total: 0` 时，HTML 显示 N/A。旧记录缺少分母时，HTML 仅显示实际计数，并标为「分母未知」。
+
+```json
+{
+  "required_total": 8,
+  "planned": 8,
+  "generated": 7,
+  "executed": 4,
+  "passed": 3
+}
+```
+
+这段示例只列覆盖计数。完整记录另列各阶段缺口、待确认和不适用项。
 
 - **计划**要求该项的每个必要见证都有可执行用例和绑定断言。
 - **已生成**要求每个必要见证都能定位到生成的 pytest 用例与具体断言。

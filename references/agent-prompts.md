@@ -71,7 +71,7 @@ API 描述：
 输出内容：
 1. schemathesis.toml（包含认证、max-examples、phases）
 2. hooks.py（至少包含 1-2 个业务规则 check）
-3. 运行命令示例
+3. 运行命令示例（单接口执行同样写入 `test-reports/<run-id>/` 并生成 `index.html`）
 4. 建议的 PR 浅测 vs Nightly 深测参数
 ```
 
@@ -104,7 +104,7 @@ OpenAPI 用于核对操作、字段和响应等接口契约，技术设计用于
 
 2. 确认后生成 tests/test_scenario_<名>.py，保留逻辑 ID 到具体断言及 pytest case ID 的映射。相同步骤和断言仅输入不同的用例参数化，执行路径不同的分支独立编写。隔离各用例数据，使用 requests 显式传递变量并断言状态码与业务字段。拒绝后不继续执行依赖成功的步骤；断言失败后仍清理本次创建且尚未删除的资源，不重复删除，单独记录清理。鉴权从环境读取，提供单独运行命令。核对实际生成的用例和断言，列出缺口。
 
-3. 生成后和运行后均按 references/test-report.md 输出四项指标：计划、已生成、已执行和已通过。每项以满足条件的逻辑 ID 去重计数，除以确认草稿中固定的已确认必测逻辑总数；分母为零写 N/A。逐项列出缺口 ID、待确认和不适用。仅当所有必要见证的断言实际求值才计为已执行，失败也计执行；全部必要断言通过才计为通过。用例启动、跳过或前置失败导致断言未到达均不算该断言已执行。记录实际通过、失败及证据、跳过、未执行及原因，便于发现部分执行。存在待确认或遗漏时不可报总体达标。指标衡量可观察的业务逻辑，不能用于推算服务端代码覆盖率。
+3. 生成后和运行后均按 references/test-report.md 输出四项指标：计划、已生成、已执行和已通过。每项以满足条件的逻辑 ID 去重计数，除以确认草稿中固定的已确认必测逻辑总数；分母为零写 N/A。逐项列出缺口 ID、待确认和不适用。仅当所有必要见证的断言实际求值才计为已执行，失败也计执行；全部必要断言通过才计为通过。用例启动、跳过或前置失败导致断言未到达均不算该断言已执行。记录实际通过、失败及证据、跳过、未执行及原因，便于发现部分执行。存在待确认或遗漏时不可报总体达标。指标衡量可观察的业务逻辑，不能用于推算服务端代码覆盖率。运行多接口场景测试时，写入 `test-reports/<run-id>/` 并渲染同轮唯一 `test-reports/<run-id>/index.html`（`evidence/` 保存 `junit.xml`、`pytest.log`、`scenario-coverage.json`；即使失败/空跑/出错也生成主报告）。
 ```
 
 ## 7. Generate a unified test plan and execute
@@ -112,7 +112,7 @@ OpenAPI 用于核对操作、字段和响应等接口契约，技术设计用于
 ```text
 本提示词用于新一轮联合测试（Schemathesis + 多接口场景）。在生成任何配置文件、YAML 草稿或运行测试前，必须先取得 OpenAPI、可读取的技术设计文档和测试目标。先检查工作区和用户已给资料，复用可读取且覆盖目标的设计；缺任一输入或技术设计不可读取时，停在输入阶段索取（缺设计时给出 references/scenario-patterns.md 的最小清单），不要输出伪造计划、YAML 或 pytest。若设计规则缺失或与 OpenAPI 冲突，列出两处出处与具体问题，相关逻辑标为待确认，不自行补预期。
 
-1. 输出统一测试计划（不为此新增确认步骤；若我只要求输出计划，到此为止，不产生任何配置、YAML 或 pytest 文件）：
+1. 输出统一测试计划（不为此新增确认步骤；若我只要求输出计划，到此为止，不产生任何配置、YAML、pytest 文件或 `test-reports/` 目录）：
    - 范围：列出纳入的接口（method/path 或 operationId）、业务链路、优先级、规则出处、排除项及原因、待确认项。
    - Schemathesis 规划（参见 references/case-volume.md）：按筛选后的操作和所选阶段列出覆盖目标、适用检查（内置 checks 与自定义 @schemathesis.check）、默认及 [[operations]] 覆盖的 fuzzing 样例预算上限，并按各选中操作有效 max-examples 求和（排除操作计 0；实际生成可少于上限）。分别说明 examples（可使用显式样例及默认响应数据源产生的值，缺显式样例也可能有生成）、coverage（按契约和配置展开，可包含默认未声明 HTTP 方法，无基线时标为待校准）、stateful（仅 OpenAPI 有可用 links 时适用，无可用 links 标明不适用）与失败缩减请求（与主用例单列，缺完整成功/对账证据标未知，确认全通过且对账一致时记 0）。明确区分预算上限（单轮选中操作有效 max-examples 求和）、失败停止条件（--max-failures）、单次请求时限（--request-timeout，三者不得合并为全局 HTTP 请求上限；若按 max-examples 控量则不配 --max-time，因其会重复 fuzzing 和 stateful 直到耗尽时间），记录选项理由、时间预算及校准假设。
    - Agent 多接口规划（参见 references/scenario-patterns.md）：复用稳定逻辑 ID、规则出处与必要见证，预估去重用例数（区分同路径参数化与独立分支函数），列出已确认必测逻辑总数 N、待确认（pending）与不适用（not_applicable），保持 100% 已确认必测规则的计划门槛。
@@ -121,5 +121,5 @@ OpenAPI 用于核对操作、字段和响应等接口契约，技术设计用于
    - 把计划选定的阶段与检查落实到生成的 schemathesis.toml（4.34.3 默认开启 stateful 推断，计划排除时必须写 [phases.stateful] enabled = false；检查配置写 [checks] enabled = false 并逐项启用计划内检查，hooks.py 实现真实业务断言）或唯一运行命令行。
    - 生成 scenarios/<名>.scenario.yaml 草稿并保留逻辑 ID 与见证绑定；请我确认 YAML 草稿，确认前不生成 tests/test_scenario_<名>.py。
    - 单接口 Schemathesis 快跑与已有 YAML/pytest 的直接运行沿用原入口，无需重走新规划门槛。
-   - 运行后联合读取 --report=json 的 exit_code、test_cases（generated/with_failures/errored）、phases（status/skip_reason）和 operations 统计，并用 --report=ndjson 的 ScenarioFinished 按 not is_probe 统计非探针主用例分阶段与 test_cases.generated 对账（探针单列，对账失败标不可采信），按 references/test-report.md 区分通过、错误、未执行、跳过、部分完成，存在 pending 或缺口时不得报总体达标。
+   - 运行后联合读取 `test-reports/<run-id>/evidence/report.json` 的 exit_code、test_cases（generated/with_failures/errored）、phases（status/skip_reason）和 operations 统计，并用 `events.ndjson` 的 ScenarioFinished 按 not is_probe 统计非探针主用例分阶段与 test_cases.generated 对账（探针单列，对账失败标不可采信），按 references/test-report.md 区分通过、错误、未执行、跳过、部分完成并交付同轮唯一 `test-reports/<run-id>/index.html`（联合测试共用同一 `<run-id>`，Schemathesis 原生 HTML 在 `schemathesis/index.html`，pytest 证据在 `evidence/`，即使失败/空跑/出错也生成主报告），存在 pending 或缺口时不得报总体达标。
 ```

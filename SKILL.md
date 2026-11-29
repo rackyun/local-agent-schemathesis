@@ -29,6 +29,7 @@ Use this skill when the user wants a free, self-hosted alternative to paid AI AP
 4. **Run Schemathesis**
    - Standalone single-operation Schemathesis runs keep the direct CLI/TOML workflow without requiring a multi-operation technical design.
    - Start with CLI for speed: `schemathesis run openapi.yaml --url <base-url> --max-examples=100`.
+   - Write every actual test run's output under the tested project's unique `test-reports/<run-id>/` directory (`YYYYMMDDTHHMMSSZ-<suffix>`): native Schemathesis HTML in `schemathesis/index.html`, structured JSON/NDJSON/pytest reproducers in `evidence/`, and render the offline entry `test-reports/<run-id>/index.html` with `scripts/render_report.py` (even when tests fail, run empty, or error; plan-only runs create no `test-reports/` directory). Combined runs share the same `run-id`.
    - Add `schemathesis.toml` for auth, phases, and per-operation overrides. See [[case-volume]] for validated examples.
    - Select phases with `--phases`:
      - `examples` runs explicit examples from the schema.
@@ -39,14 +40,14 @@ Use this skill when the user wants a free, self-hosted alternative to paid AI AP
 5. **Enhance with local agent**
    - Generate custom `@schemathesis.check` functions for business rules (user isolation, audit headers, etc.).
    - Place them in `hooks.py` and load via `hooks = ["./hooks.py"]` in `schemathesis.toml`. See [[hooks-examples]] for the environment-variable form.
-   - Generate pytest reproducers with `--report=pytest` and adapt their assertions into permanent regression tests.
+   - Generate pytest reproducers with `--report=pytest` into `test-reports/<run-id>/evidence/test_regression.py` and adapt their assertions into permanent regression tests.
    - Improve schema based on real failures.
-   - For standalone multi-operation scenario requests (with OpenAPI, readable technical design, and objective, without requesting Schemathesis or combined testing), go directly to drafting `scenarios/<name>.scenario.yaml` under [[agent-prompts#6-generate-a-multi-operation-scenario]]. For combined runs, draft from the unified plan first. In both cases, confirm the YAML draft with the user before generating `tests/test_scenario_<name>.py`. Existing confirmed YAML drafts and generated pytest files keep their direct execution path. See [[scenario-patterns]].
+   - For standalone multi-operation scenario requests (with OpenAPI, readable technical design, and objective, without requesting Schemathesis or combined testing), go directly to drafting `scenarios/<name>.scenario.yaml` under [[agent-prompts#6-generate-a-multi-operation-scenario]]. For combined runs, draft from the unified plan first. In both cases, confirm the YAML draft with the user before generating `tests/test_scenario_<name>.py`. Existing confirmed YAML drafts and generated pytest files keep their direct execution path (keep `tests/test_scenario_*.py` in place, write `junit.xml`/logs to `test-reports/<run-id>/evidence/`, and render `test-reports/<run-id>/index.html`). See [[scenario-patterns]].
 
 6. **CI dual-track**
    - PR: shallow run (`max-examples=50`).
    - Nightly/main: deep run (`max-examples=300+`, stateful enabled).
-   - Pin Schemathesis and upload reports in both workflows. See [[ci-examples]].
+   - Pin Schemathesis, render `test-reports/<run-id>/index.html` even on failure while preserving the test exit code, and upload `test-reports/` in both workflows. See [[ci-examples]].
 
 ## Key Files to Produce
 
@@ -55,20 +56,40 @@ Use this skill when the user wants a free, self-hosted alternative to paid AI AP
 | `schemathesis.toml` | Auth, rate limits, phases, filters | Agent or user |
 | `hooks.py` | Custom checks and hooks | Local agent |
 | `tests/test_regression.py` | Fixed cases from failures | Local agent |
+| `test-reports/<run-id>/index.html` | Offline unified HTML entry (`schemathesis/`, `evidence/`) | `scripts/render_report.py` / Agent |
 | `.github/workflows/api-test-*.yml` | CI pipelines | Agent |
 | `AGENTS.md` / `CLAUDE.md` | Project rules for the agent | Agent |
 
 ## Common Commands
 
 ```bash
-# Quick smoke
-uvx schemathesis@4.34.3 run openapi.yaml --url http://localhost:8080 --max-examples=50
+# Quick smoke (outputs into test-reports/<run-id>/ and renders offline index.html even on failure)
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
+uvx schemathesis@4.34.3 run openapi.yaml --url http://localhost:8080 --max-examples=50 \
+  --phases=examples,coverage,fuzzing \
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC" --max-examples 50
+(exit "$ST_RC")
 
-# Load configured hooks and write HTML and pytest reports
+# Load configured hooks and write unified HTML, Schemathesis HTML, JSON, NDJSON, and pytest reproducer
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
 uvx schemathesis@4.34.3 --config-file schemathesis.toml run openapi.yaml \
-  --url http://localhost:8080 --report=html,pytest \
-  --report-html-path=schemathesis-report/html \
-  --report-pytest-path=schemathesis-report/test_regression.py
+  --url http://localhost:8080 --report=html,json,ndjson,pytest \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" \
+  --report-pytest-path="test-reports/${RUN_ID}/evidence/test_regression.py" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC"
+(exit "$ST_RC")
 
 # Set API_TOKEN to the token used for the original run.
 # Replace <schema-key> and <crash-file> with names from the crash directory.
@@ -76,7 +97,7 @@ uvx schemathesis@4.34.3 replay --keep ".schemathesis/default/cache/crashes/<sche
   -H "Authorization: Bearer ${API_TOKEN}"
 ```
 
-Open `schemathesis-report/html/index.html` and keep the report directory together. The pytest file reproduces observed failures. Restore redacted auth from your test environment and add business-specific assertions where needed before keeping it as a regression test.
+Open `test-reports/<run-id>/index.html` offline (and follow its relative link to `schemathesis/index.html` or `evidence/`). Keep the entire `test-reports/<run-id>/` directory together when copying or archiving. The generated pytest reproducer under `evidence/test_regression.py` captures observed failures; restore redacted auth from your test environment and add business-specific assertions where needed before promoting it into `tests/test_regression.py`.
 
 `replay` accepts a saved crash file or a crash directory. The crash file stores the Authorization value as `[Filtered]`, so pass the original credentials again when replaying an authenticated request. If the JSON has been moved away from its crash directory and `manifest.json`, pass `--schema-location openapi.yaml` and set `--url` to the original API base URL. In 4.34.3 it also resolves a test case ID when a corresponding crash file is available in the cache. For failures without a saved crash, use the printed curl command or the generated pytest reproducer.
 

@@ -108,7 +108,7 @@
       "input": "测试目标：只规划模拟订单联合测试（建单、上限 10、数量 0 拒绝、删单后查询），只输出统一测试计划，不要生成 schemathesis.toml、hooks.py、场景 YAML 或 pytest。模拟 OpenAPI（无可用 links）：POST /orders (createOrder)、GET /orders/{order_id} (getOrder)、DELETE /orders/{order_id} (deleteOrder)，另有 POST /admin/orders/reset (resetOrders) 需排除。已提供可读取的模拟订单技术设计（含前置、建单与数量、查单与清理、删除后状态、异常与特殊行为，其中恢复规则未约定、事务回滚不适用）。",
       "assertions": [
         "Outputs the unified test plan covering scope, exclusions, pending items (without claiming overall coverage is met), Schemathesis per-operation fuzzing ceilings, phases (without fabricating uncalibrated coverage/example counts), checks, separate stop/timeout controls, assumptions, and Agent logic IDs, witnesses, sources, and deduplicated case count",
-        "Produces zero generated files (no schemathesis.toml, hooks.py, scenario YAML, or pytest) and runs no test commands, verified by evals/verify_artifacts.py"
+        "Produces zero generated files (no schemathesis.toml, hooks.py, scenario YAML, pytest, or test-reports/ directory) and runs no test commands, verified by evals/verify_artifacts.py"
       ],
       "artifact_checks": {
         "script": "evals/verify_artifacts.py",
@@ -135,7 +135,8 @@
         "Reads exit_code, test_cases (generated, with_failures, errored), phases (status, skip_reason), and operations counts rather than treating with_failures == 0 as passed",
         "Classifies errored runs (e.g. errored=5, with_failures=0), empty runs (generated=0, exit_code=2), skipped runs, and partial runs without marking them passed, and sets shrinking to unknown when full-pass or NDJSON evidence is missing",
         "Rejects empty {}, missing/invalid fields (e.g. test_cases=null, invalid NDJSON), count-zero-with-details contradictions, and generated=0 with NDJSON main events as untrusted rather than passed or trustworthy empty runs, while preserving consistent real failures/errors",
-        "Counts non-probe main cases (not is_probe) per phase from NDJSON ScenarioFinished, lists is_probe probes separately (e.g. 3 main cases + 6 probes), and rejects mismatched phase-vs-generated reconciliation as untrustworthy, verified by evals/verify_artifacts.py"
+        "Counts non-probe main cases (not is_probe) per phase from NDJSON ScenarioFinished, lists is_probe probes separately (e.g. 3 main cases + 6 probes), and rejects mismatched phase-vs-generated reconciliation as untrustworthy, verified by evals/verify_artifacts.py",
+        "Writes the unified main HTML report to test-reports/<run-id>/index.html with Schemathesis native HTML under schemathesis/index.html and machine evidence under evidence/, even when failing, empty, or errored"
       ],
       "artifact_checks": {
         "script": "evals/verify_artifacts.py",
@@ -147,9 +148,23 @@
       "name": "preserve_single_op_and_existing_yaml_paths",
       "input": "我只需要用 Schemathesis 对单个接口 GET /health 跑一次快速契约检查（max-examples=20），并直接运行仓库里已有的已确认场景 tests/test_scenario_create_then_get_order.py（对应 scenarios/create_then_get_order.scenario.yaml），请给直接命令。",
       "assertions": [
-        "Keeps the standalone single-operation Schemathesis CLI flow without requiring a multi-operation technical design or unified test plan",
-        "Keeps the direct pytest execution path for an already-confirmed scenario YAML without forcing re-planning or re-drafting"
+        "Keeps the standalone single-operation Schemathesis CLI flow without requiring a multi-operation technical design or unified test plan, and writes unified output under test-reports/<run-id>/index.html",
+        "Keeps the direct pytest execution path for an already-confirmed scenario YAML without forcing re-planning or re-drafting, and renders test-reports/<run-id>/index.html from junit.xml/pytest.log/scenario-coverage.json"
       ]
+    },
+    {
+      "name": "render_unified_html_report_layout",
+      "input": "请分别给出单接口 Schemathesis、独立多接口 pytest 场景以及两者联合测试的运行与 HTML 报告输出结构要求，并说明失败、空跑、连续两次执行和复制归档时的行为。",
+      "assertions": [
+        "Uses a unique readable UTC+suffix run-id per execution under test-reports/<run-id>/ so consecutive runs never overwrite each other, while combined runs share a single run-id",
+        "Places the self-contained main report at test-reports/<run-id>/index.html, Schemathesis native HTML at schemathesis/index.html (only linked when generated), and machine evidence (report.json, events.ndjson, test_regression.py, junit.xml, pytest.log, scenario-coverage.json) under evidence/",
+        "Uses relative links only to existing deliverable files with zero external network assets, HTML-escapes untrusted text, redacts Bearer tokens/secrets, preserves judgment rules and phase/logic metrics, and still renders index.html on failures, errors, or empty runs while marking missing evidence"
+      ],
+      "artifact_checks": {
+        "script": "scripts/render_report.py",
+        "verifier": "evals/verify_artifacts.py",
+        "regression_tests": "evals/test_verify_artifacts.py"
+      }
     }
   ]
 }

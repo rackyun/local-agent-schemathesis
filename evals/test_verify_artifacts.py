@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,9 +16,13 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from render_report import generate_run_id, render_report
 from verify_artifacts import (
     ArtifactValidationError,
+    evaluate_workspace_case,
     reconcile_schemathesis_report,
+    verify_html_report_bundle,
     verify_plan_before_generation,
     verify_plan_only_artifacts,
     verify_schemathesis_config,
@@ -135,9 +141,32 @@ def _start_mock_server(*, mismatch_get_id: bool = False):
         def log_message(self, *args):
             pass
 
+        def _drain_request_body(self) -> bytes:
+            te = self.headers.get("Transfer-Encoding", "").lower()
+            if "chunked" in te:
+                chunks: list[bytes] = []
+                while True:
+                    line = self.rfile.readline()
+                    if not line:
+                        break
+                    size_str = line.split(b";", 1)[0].strip()
+                    if not size_str:
+                        break
+                    size = int(size_str, 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            ln = int(self.headers.get("Content-Length", 0) or 0)
+            return self.rfile.read(ln) if ln > 0 else b""
+
         def _405(self):
+            self._drain_request_body()
             self.send_response(405)
             self.send_header("Allow", "GET, POST, DELETE")
+            self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_HEAD(self):
@@ -159,8 +188,7 @@ def _start_mock_server(*, mismatch_get_id: bool = False):
             self._405()
 
         def do_POST(self):
-            ln = int(self.headers.get("Content-Length", 0))
-            body = self.rfile.read(ln) if ln else b"{}"
+            body = self._drain_request_body() or b"{}"
             if self.path == "/orders":
                 try:
                     data = json.loads(body)
@@ -188,6 +216,7 @@ def _start_mock_server(*, mismatch_get_id: bool = False):
             self.end_headers()
 
         def do_GET(self):
+            self._drain_request_body()
             if self.path.startswith("/orders/"):
                 oid = self.path[len("/orders/") :]
                 if oid in orders:
@@ -204,6 +233,7 @@ def _start_mock_server(*, mismatch_get_id: bool = False):
             self.end_headers()
 
         def do_DELETE(self):
+            self._drain_request_body()
             if self.path.startswith("/orders/"):
                 oid = self.path[len("/orders/") :]
                 if oid in orders:
@@ -1100,3 +1130,590 @@ not_a_server_error = { enabled = true }
             expected_phases={"examples": True, "coverage": True, "fuzzing": True, "stateful": False},
             expected_checks={"not_a_server_error"},
         )
+
+
+def _extract_scenario_pytest_code() -> str:
+    text = (REPO_ROOT / "references" / "scenario-patterns.md").read_text(encoding="utf-8")
+    m = re.search(r"```python\n(# tests/test_scenario_create_then_get_order\.py.*?)\n```", text, re.S)
+    assert m, "Missing scenario pytest snippet in references/scenario-patterns.md"
+    return m.group(1)
+
+
+def _extract_ci_run_blocks() -> tuple[str, str]:
+    text = (REPO_ROOT / "references" / "ci-examples.md").read_text(encoding="utf-8")
+    blocks = re.findall(r"        run: \|\n((?:          .*\n)+)", text)
+    assert len(blocks) >= 2, f"Expected 2 CI run blocks in references/ci-examples.md, got {len(blocks)}"
+    return (
+        "\n".join(line[10:] for line in blocks[0].splitlines()),
+        "\n".join(line[10:] for line in blocks[1].splitlines()),
+    )
+
+
+def test_unified_html_report_single_op_scenario_combined_copy_and_isolation():
+    toml_text, hooks_text = _extract_case_volume_artifacts()
+    scenario_pytest_code = _extract_scenario_pytest_code()
+    srv, port = _start_mock_server(mismatch_get_id=False)
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "openapi.json").write_text(json.dumps(_mock_order_spec()), encoding="utf-8")
+            (p / "schemathesis.toml").write_text(toml_text, encoding="utf-8")
+            (p / "hooks.py").write_text(hooks_text, encoding="utf-8")
+            (p / "tests").mkdir()
+            scenario_test_file = p / "tests" / "test_scenario_create_then_get_order.py"
+            scenario_test_file.write_text(scenario_pytest_code, encoding="utf-8")
+            # Keep hand-written test_scenario_*.py location intact
+            assert scenario_test_file.is_file()
+
+            # 1. Single-operation Schemathesis -> test-reports/<run1>/
+            run1 = generate_run_id()
+            run1_dir = p / "test-reports" / run1
+            st_single = subprocess.run(
+                [
+                    "uvx",
+                    "--offline",
+                    "schemathesis@4.34.3",
+                    "run",
+                    str(p / "openapi.json"),
+                    "--url",
+                    base_url,
+                    "--include-operation-id=getOrder",
+                    "--phases=examples,coverage,fuzzing",
+                    "--max-examples=5",
+                    "--seed=1",
+                    "--workers=1",
+                    "--report=html,json,ndjson,pytest",
+                    "--report-html-path",
+                    str(run1_dir / "schemathesis"),
+                    "--report-json-path",
+                    str(run1_dir / "evidence" / "report.json"),
+                    "--report-ndjson-path",
+                    str(run1_dir / "evidence" / "events.ndjson"),
+                    "--report-pytest-path",
+                    str(run1_dir / "evidence" / "test_regression.py"),
+                ],
+                cwd=str(p),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert st_single.returncode == 0, st_single.stdout + st_single.stderr
+            render_report(
+                run1_dir,
+                mode="single",
+                planned_phases={"examples", "coverage", "fuzzing"},
+                schemathesis_exit_code=st_single.returncode,
+                max_examples="5",
+            )
+            info1 = verify_html_report_bundle(run1_dir)
+            assert "schemathesis/index.html" in info1["links"]
+            assert "evidence/report.json" in info1["links"]
+            assert "evidence/junit.xml" not in info1["links"]
+            rep1 = json.loads((run1_dir / "evidence" / "report.json").read_text(encoding="utf-8"))
+            nd1 = (run1_dir / "evidence" / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            assert reconcile_schemathesis_report(rep1, nd1, planned_phases={"examples", "coverage", "fuzzing"})["status"] == "passed"
+            html1 = (run1_dir / "index.html").read_text(encoding="utf-8")
+            assert "通过" in html1
+
+            # 2. Standalone multi-op pytest scenario -> test-reports/<run2>/ (no overwrite, no schemathesis/)
+            run2 = generate_run_id()
+            assert run2 != run1
+            run2_dir = p / "test-reports" / run2
+            (run2_dir / "evidence").mkdir(parents=True, exist_ok=True)
+            cov_payload = {
+                "required_total": 8,
+                "planned": 8,
+                "generated": 7,
+                "executed": 4,
+                "passed": 3,
+                "pending": ["restore-deleted-order"],
+                "not_applicable": [{"id": "rollback", "reason": "no transaction contract"}],
+                "gaps": [],
+                "claimed_overall_met": False,
+            }
+            (run2_dir / "evidence" / "scenario-coverage.json").write_text(
+                json.dumps(cov_payload), encoding="utf-8"
+            )
+            env = {
+                **os.environ,
+                "API_BASE_URL": base_url,
+                "API_TOKEN": "synthetic-scenario-token",
+                "PYTHONDONTWRITEBYTECODE": "1",
+            }
+            py_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    str(scenario_test_file),
+                    "-v",
+                    "-p",
+                    "no:cacheprovider",
+                    f"--junitxml={run2_dir / 'evidence' / 'junit.xml'}",
+                ],
+                cwd=str(p),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            (run2_dir / "evidence" / "pytest.log").write_text(
+                py_res.stdout + py_res.stderr, encoding="utf-8"
+            )
+            assert py_res.returncode == 0, py_res.stdout + py_res.stderr
+            render_report(
+                run2_dir,
+                mode="scenario",
+                planned_phases=set(),
+                pytest_exit_code=py_res.returncode,
+            )
+            assert not (run2_dir / "schemathesis").exists()
+            info2 = verify_html_report_bundle(run2_dir)
+            assert "schemathesis/index.html" not in info2["links"]
+            assert "evidence/junit.xml" in info2["links"]
+            assert "evidence/pytest.log" in info2["links"]
+            assert "evidence/scenario-coverage.json" in info2["links"]
+            assert "<td>7/8（87.5%）</td>" in (run2_dir / "index.html").read_text(encoding="utf-8")
+            assert scenario_test_file.is_file()
+
+            # 3. Combined run sharing one run_id
+            run3 = generate_run_id()
+            assert run3 not in {run1, run2}
+            run3_dir = p / "test-reports" / run3
+            st_comb = subprocess.run(
+                [
+                    "uvx",
+                    "--offline",
+                    "schemathesis@4.34.3",
+                    "--config-file",
+                    str(p / "schemathesis.toml"),
+                    "run",
+                    str(p / "openapi.json"),
+                    "--url",
+                    base_url,
+                    "--seed=1",
+                    "--workers=1",
+                    "--report=html,json,ndjson,pytest",
+                    "--report-html-path",
+                    str(run3_dir / "schemathesis"),
+                    "--report-json-path",
+                    str(run3_dir / "evidence" / "report.json"),
+                    "--report-ndjson-path",
+                    str(run3_dir / "evidence" / "events.ndjson"),
+                    "--report-pytest-path",
+                    str(run3_dir / "evidence" / "test_regression.py"),
+                ],
+                cwd=str(p),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert st_comb.returncode == 0, st_comb.stdout + st_comb.stderr
+            py_comb = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    str(scenario_test_file),
+                    "-v",
+                    "-p",
+                    "no:cacheprovider",
+                    f"--junitxml={run3_dir / 'evidence' / 'junit.xml'}",
+                ],
+                cwd=str(p),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            (run3_dir / "evidence" / "pytest.log").write_text(
+                py_comb.stdout + py_comb.stderr, encoding="utf-8"
+            )
+            assert py_comb.returncode == 0
+            (run3_dir / "evidence" / "scenario-coverage.json").write_text(
+                json.dumps(cov_payload), encoding="utf-8"
+            )
+            render_report(
+                run3_dir,
+                mode="combined",
+                planned_phases={"examples", "coverage", "fuzzing"},
+                schemathesis_exit_code=st_comb.returncode,
+                pytest_exit_code=py_comb.returncode,
+                max_examples="40",
+            )
+            info3 = verify_html_report_bundle(run3_dir)
+            assert "schemathesis/index.html" in info3["links"]
+            assert "evidence/report.json" in info3["links"]
+            assert "evidence/junit.xml" in info3["links"]
+            assert "evidence/scenario-coverage.json" in info3["links"]
+
+            # All three run folders coexist without overwriting
+            assert (run1_dir / "index.html").is_file()
+            assert (run2_dir / "index.html").is_file()
+            assert (run3_dir / "index.html").is_file()
+
+            # 4. Copying run3_dir elsewhere preserves all relative links
+            copied_parent = Path(tmp) / "archived-copy"
+            copied_run3 = copied_parent / run3
+            shutil.copytree(run3_dir, copied_run3)
+            verify_html_report_bundle(copied_run3)
+    finally:
+        srv.shutdown()
+
+
+def test_unified_html_report_failures_empty_xss_masking_and_plan_only_guard():
+    # A. Failure + Network error + Empty run all still produce renderable index.html
+    srv, port = _start_mock_server(mismatch_get_id=True)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "openapi.json").write_text(json.dumps(_mock_order_spec()), encoding="utf-8")
+            toml_text, hooks_text = _extract_case_volume_artifacts()
+            (p / "schemathesis.toml").write_text(toml_text, encoding="utf-8")
+            (p / "hooks.py").write_text(hooks_text, encoding="utf-8")
+
+            fail_dir = p / "test-reports" / generate_run_id()
+            st_fail = subprocess.run(
+                [
+                    "uvx",
+                    "--offline",
+                    "schemathesis@4.34.3",
+                    "--config-file",
+                    str(p / "schemathesis.toml"),
+                    "run",
+                    str(p / "openapi.json"),
+                    "--url",
+                    f"http://127.0.0.1:{port}",
+                    "--mode=all",
+                    "--seed=1",
+                    "--workers=1",
+                    "--report=html,json,ndjson,pytest",
+                    "--report-html-path",
+                    str(fail_dir / "schemathesis"),
+                    "--report-json-path",
+                    str(fail_dir / "evidence" / "report.json"),
+                    "--report-ndjson-path",
+                    str(fail_dir / "evidence" / "events.ndjson"),
+                    "--report-pytest-path",
+                    str(fail_dir / "evidence" / "test_regression.py"),
+                ],
+                cwd=str(p),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert st_fail.returncode != 0
+            render_report(
+                fail_dir,
+                mode="single",
+                planned_phases={"examples", "coverage", "fuzzing"},
+                schemathesis_exit_code=st_fail.returncode,
+            )
+            fail_info = verify_html_report_bundle(fail_dir)
+            assert "schemathesis/index.html" in fail_info["links"]
+            rep_fail = json.loads((fail_dir / "evidence" / "report.json").read_text(encoding="utf-8"))
+            nd_fail = (fail_dir / "evidence" / "events.ndjson").read_text(encoding="utf-8").splitlines()
+            rec_fail = reconcile_schemathesis_report(rep_fail, nd_fail, planned_phases={"examples", "coverage", "fuzzing"})
+            assert rec_fail["status"] == "partial"
+            assert rec_fail["with_failures"] > 0
+            assert "部分完成" in (fail_dir / "index.html").read_text(encoding="utf-8")
+
+            # Real network error run still renders index.html
+            err_dir = p / "test-reports" / generate_run_id()
+            st_err = subprocess.run(
+                [
+                    "uvx",
+                    "--offline",
+                    "schemathesis@4.34.3",
+                    "run",
+                    str(p / "openapi.json"),
+                    "--url",
+                    "http://127.0.0.1:1",
+                    "--phases=fuzzing",
+                    "--max-examples=1",
+                    "--report=html,json,ndjson,pytest",
+                    "--report-html-path",
+                    str(err_dir / "schemathesis"),
+                    "--report-json-path",
+                    str(err_dir / "evidence" / "report.json"),
+                    "--report-ndjson-path",
+                    str(err_dir / "evidence" / "events.ndjson"),
+                    "--report-pytest-path",
+                    str(err_dir / "evidence" / "test_regression.py"),
+                ],
+                cwd=str(p),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert st_err.returncode != 0
+            render_report(
+                err_dir,
+                mode="single",
+                planned_phases={"fuzzing"},
+                schemathesis_exit_code=st_err.returncode,
+            )
+            verify_html_report_bundle(err_dir)
+            assert "错误" in (err_dir / "index.html").read_text(encoding="utf-8")
+
+            # Empty run without schemathesis/index.html still renders index.html cleanly
+            empty_dir = p / "test-reports" / generate_run_id()
+            (empty_dir / "evidence").mkdir(parents=True, exist_ok=True)
+            (empty_dir / "evidence" / "report.json").write_text(
+                json.dumps(
+                    {
+                        "exit_code": 2,
+                        "test_cases": {"generated": 0, "with_failures": 0, "errored": 0},
+                        "failures": [],
+                        "errors": [],
+                        "phases": {
+                            "examples": {"status": "skip", "skip_reason": "no_examples"},
+                            "coverage": {"status": "skip", "skip_reason": "disabled"},
+                            "fuzzing": {"status": "skip", "skip_reason": "disabled"},
+                            "stateful": {"status": "skip", "skip_reason": "disabled"},
+                        },
+                        "operations": {"selected": 1, "tested": 0, "errored": 0, "skipped": 1, "skip_reasons": ["no_examples"]},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (empty_dir / "evidence" / "events.ndjson").write_text("", encoding="utf-8")
+            render_report(
+                empty_dir,
+                mode="single",
+                planned_phases={"examples"},
+                schemathesis_exit_code=2,
+            )
+            empty_info = verify_html_report_bundle(empty_dir)
+            assert "未执行（空跑）" in (empty_dir / "index.html").read_text(encoding="utf-8")
+            assert "schemathesis/index.html" not in empty_info["links"]
+
+            # B. XSS escaping + credential redaction
+            xss_dir = p / "test-reports" / generate_run_id()
+            (xss_dir / "evidence").mkdir(parents=True, exist_ok=True)
+            (xss_dir / "evidence" / "report.json").write_text(
+                json.dumps(
+                    {
+                        "exit_code": 1,
+                        "test_cases": {"generated": 1, "with_failures": 1, "errored": 0},
+                        "failures": [
+                            {
+                                "operation": "POST /orders",
+                                "check": "not_a_server_error",
+                                "message": "<script>alert('xss')</script> Authorization: Bearer secret-demo-token-xyz X-API-Key: api-secret-999",
+                            }
+                        ],
+                        "errors": [],
+                        "phases": {
+                            "examples": {"status": "failure", "skip_reason": None},
+                            "coverage": {"status": "skip", "skip_reason": "disabled"},
+                            "fuzzing": {"status": "skip", "skip_reason": "disabled"},
+                            "stateful": {"status": "skip", "skip_reason": "disabled"},
+                        },
+                        "operations": {"selected": 1, "tested": 1, "errored": 0, "skipped": 0, "skip_reasons": []},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (xss_dir / "evidence" / "events.ndjson").write_text(
+                json.dumps(
+                    {
+                        "ScenarioFinished": {
+                            "phase": "examples",
+                            "recorder": {"label": "POST /orders", "cases": {"a": {"is_probe": False}}},
+                        }
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (xss_dir / "evidence" / "pytest.log").write_text(
+                "Authorization: Bearer secret-demo-token-xyz\n<img src=x onerror=alert(1)>\n",
+                encoding="utf-8",
+            )
+            render_report(
+                xss_dir,
+                mode="combined",
+                planned_phases={"examples"},
+                schemathesis_exit_code=1,
+                pytest_exit_code=1,
+            )
+            xss_html = (xss_dir / "index.html").read_text(encoding="utf-8")
+            assert "<script>alert('xss')</script>" not in xss_html
+            assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in xss_html
+            assert "<img src=x" not in xss_html
+            verify_html_report_bundle(
+                xss_dir, forbid_secrets=("secret-demo-token-xyz", "api-secret-999")
+            )
+
+            # C. Verifier rejects external assets or unredacted secret if tampered
+            tampered_dir = p / "test-reports" / "tampered-bad"
+            shutil.copytree(xss_dir, tampered_dir)
+            (tampered_dir / "index.html").write_text(
+                xss_html.replace("</body>", '<link rel="stylesheet" href="https://example.com/a.css"></body>'),
+                encoding="utf-8",
+            )
+            with pytest.raises(ArtifactValidationError, match="External HTTP"):
+                verify_html_report_bundle(tampered_dir, require_run_id_pattern=False)
+
+            # D. plan_only_without_generation rejects workspace containing test-reports/
+            plan_ws = p / "plan-only-ws"
+            (plan_ws / "test-reports").mkdir(parents=True)
+            events_file = p / "plan-only-events.json"
+            events_file.write_text(
+                json.dumps({"events": [{"seq": 1, "stage": "unified_plan"}], "claimed_overall_met": False}),
+                encoding="utf-8",
+            )
+            with pytest.raises(ArtifactValidationError, match="test-reports"):
+                evaluate_workspace_case("plan_only_without_generation", plan_ws, events_path=events_file)
+    finally:
+        srv.shutdown()
+
+
+def test_ci_examples_shell_blocks_local_simulation():
+    pr_script, nightly_script = _extract_ci_run_blocks()
+    toml_text, hooks_text = _extract_case_volume_artifacts()
+    srv, port = _start_mock_server(mismatch_get_id=False)
+    try:
+        for scenario_name, target_url, expected_zero in (
+            ("pass", f"http://127.0.0.1:{port}", True),
+            ("fail", "http://127.0.0.1:1", False),
+        ):
+            for idx, (tmpl_script, use_renderer) in enumerate(
+                ((pr_script, True), (nightly_script, False))
+            ):
+                with tempfile.TemporaryDirectory() as tmp:
+                    p = Path(tmp)
+                    (p / "openapi.yaml").write_text(json.dumps(_mock_order_spec()), encoding="utf-8")
+                    (p / "schemathesis.toml").write_text(toml_text, encoding="utf-8")
+                    (p / "hooks.py").write_text(hooks_text, encoding="utf-8")
+                    if use_renderer:
+                        (p / "scripts").mkdir()
+                        shutil.copy2(REPO_ROOT / "scripts" / "render_report.py", p / "scripts" / "render_report.py")
+                        (p / "evals").mkdir()
+                        shutil.copy2(REPO_ROOT / "evals" / "verify_artifacts.py", p / "evals" / "verify_artifacts.py")
+                    adapted = (
+                        tmpl_script.replace(
+                            "schemathesis run openapi.yaml",
+                            "uvx --offline schemathesis@4.34.3 run openapi.yaml",
+                        )
+                        .replace("--max-examples=50", "--max-examples=2")
+                        .replace("--max-examples=400", "--max-examples=2")
+                        .replace("--max-examples 50", "--max-examples 2")
+                        .replace("--max-examples 400", "--max-examples 2")
+                    )
+                    res = subprocess.run(
+                        ["bash", "-eu", "-c", adapted],
+                        cwd=str(p),
+                        env={
+                            **os.environ,
+                            "STAGING_URL": target_url,
+                            "STAGING_API_TOKEN": "ci-dummy-token-123",
+                            "PYTHONDONTWRITEBYTECODE": "1",
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if expected_zero:
+                        assert res.returncode == 0, f"{scenario_name} block {idx} failed: {res.stdout}\n{res.stderr}"
+                    else:
+                        assert res.returncode != 0, f"{scenario_name} block {idx} should preserve non-zero rc"
+                    runs = list((p / "test-reports").iterdir())
+                    assert len(runs) == 1
+                    verify_html_report_bundle(runs[0], forbid_secrets=("ci-dummy-token-123",))
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "generated", "phase_status", "junit", "pytest_rc", "expected"),
+    [
+        (0, 1, "success", "pass", 0, "通过"),
+        (1, 1, "error", "pass", 0, "错误"),
+        (1, 1, "error", None, None, "错误"),
+        (2, 0, "skip", "pass", 0, "未执行（空跑）"),
+        (2, 3, "success", "pass", 0, "不可采信"),
+        (0, 1, "success", "empty", 5, "未执行（空跑）"),
+        (0, 1, "success", "error", 1, "错误"),
+        (0, 1, "success", None, None, "缺失"),
+    ],
+)
+def test_combined_report_header(tmp_path, exit_code, generated, phase_status, junit, pytest_rc, expected):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    errored = int(phase_status == "error")
+    report = {
+        "exit_code": exit_code,
+        "test_cases": {"generated": generated, "with_failures": 0, "errored": errored},
+        "failures": [],
+        "errors": [{"type": "Network Error"}] if errored else [],
+        "phases": {
+            phase: {"status": status, "skip_reason": "disabled" if status == "skip" else None}
+            for phase, status in (
+                ("examples", phase_status), ("coverage", "skip"), ("fuzzing", "skip"), ("stateful", "skip")
+            )
+        },
+        "operations": {
+            "selected": 1, "tested": int(bool(generated)), "errored": errored,
+            "skipped": int(not generated), "skip_reasons": [],
+        },
+    }
+    event = {"ScenarioFinished": {
+        "phase": "examples",
+        "recorder": {"label": "GET /orders", "cases": {"case": {"is_probe": False}}},
+    }}
+    (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    (evidence / "events.ndjson").write_text(json.dumps(event) if generated else "", encoding="utf-8")
+    if junit is not None:
+        tests = int(junit != "empty")
+        errors = int(junit == "error")
+        (evidence / "junit.xml").write_text(f'<testsuite tests="{tests}" errors="{errors}"/>', encoding="utf-8")
+
+    html = render_report(
+        tmp_path, mode="combined", planned_phases={"examples"}, pytest_exit_code=pytest_rc,
+    ).read_text(encoding="utf-8")
+    assert re.search(rf"<h1>[^\n]*>{re.escape(expected)}</span></h1>", html)
+    if junit is None:
+        assert "evidence/junit.xml（缺失文件" in html
+    if exit_code == 2:
+        assert "<code>2</code>" in html
+        assert "2=未执行" not in html
+
+
+@pytest.mark.parametrize(
+    ("denominator", "count", "expected"),
+    [({"required_total": 0}, 0, "0/0（N/A）"), ({}, 7, "7（分母未知）")],
+)
+def test_scenario_coverage_empty_or_unknown_denominator(tmp_path, denominator, count, expected):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "scenario-coverage.json").write_text(
+        json.dumps({**denominator, "generated": count}), encoding="utf-8",
+    )
+    html = render_report(tmp_path, mode="scenario", planned_phases=set()).read_text(encoding="utf-8")
+    assert f"<td>{expected}</td>" in html
+    if not denominator:
+        assert "固定分母 N=0" not in html
+        assert "/0（N/A）" not in html
+
+
+def test_plan_only_keeps_declared_historical_reports(tmp_path):
+    workspace = tmp_path / "project"
+    old_report = workspace / "test-reports" / "old" / "index.html"
+    old_report.parent.mkdir(parents=True)
+    old_report.write_text("<h1>Historical report</h1>", encoding="utf-8")
+    events = tmp_path / "events.json"
+    events.write_text(json.dumps({
+        "events": [{"seq": 1, "stage": "unified_plan"}],
+        "allowed_input_files": [old_report.relative_to(workspace).as_posix()],
+    }), encoding="utf-8")
+
+    assert evaluate_workspace_case("plan_only_without_generation", workspace, events_path=events)["generated_files"] == []
+    new_report = workspace / "test-reports" / "new" / "index.html"
+    new_report.parent.mkdir()
+    new_report.write_text("<h1>New report</h1>", encoding="utf-8")
+    with pytest.raises(ArtifactValidationError, match="test-reports/new/index.html"):
+        evaluate_workspace_case("plan_only_without_generation", workspace, events_path=events)
+    assert old_report.read_text(encoding="utf-8") == "<h1>Historical report</h1>"
