@@ -15,7 +15,7 @@ class ArtifactValidationError(AssertionError):
     """Raised when generated configs, plans, or reports violate skill rules."""
 
 
-_VALID_PHASE_STATUSES = {"success", "failure", "error", "skip"}
+_VALID_PHASE_STATUSES = ("success", "failure", "error", "skip")
 _ALL_SCHEMATHESIS_PHASES = ("examples", "coverage", "fuzzing", "stateful")
 
 
@@ -343,7 +343,7 @@ def reconcile_schemathesis_report(
             continue
         try:
             ev = json.loads(raw)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             evidence_issues.append(f"invalid ndjson JSON at line {idx}")
             ndjson_valid = False
             continue
@@ -365,6 +365,7 @@ def reconcile_schemathesis_report(
             continue
         saw_scenario_finished = True
         phase = sf["phase"]
+        main_by_phase.setdefault(phase, 0)
         label = rec.get("label") if isinstance(rec.get("label"), str) else "<unknown>"
         for case in rec["cases"].values():
             if not isinstance(case, dict):
@@ -374,7 +375,7 @@ def reconcile_schemathesis_report(
             if case.get("is_probe") is True:
                 probes_total += 1
             else:
-                main_by_phase[phase] = main_by_phase.get(phase, 0) + 1
+                main_by_phase[phase] += 1
                 main_by_op[(phase, label)] = main_by_op.get((phase, label), 0) + 1
 
     main_total = sum(main_by_phase.values())
@@ -409,7 +410,7 @@ def reconcile_schemathesis_report(
 
     is_errored_run = (
         (errored or 0) > 0
-        or (ops_errored or 0) > 0
+        or (_is_non_neg_int(ops_errored) and ops_errored > 0)
         or any(s == "error" for s in planned_statuses.values())
     )
     empty_run_signal = (ops_tested == 0) or (exit_code == 2)
@@ -742,13 +743,18 @@ def verify_html_report_bundle(
             raise ArtifactValidationError("Unredacted credential found in index.html")
 
     hrefs = re.findall(r'<a\s+[^>]*href="([^"]+)"', html_text)
+    fragment_targets = set(re.findall(r'<[a-z][^>]*\sid="([^"]+)"', html_text))
     for href in hrefs:
+        if href.startswith("#"):
+            if href[1:] not in fragment_targets:
+                raise ArtifactValidationError(f"Broken section link in index.html: {href}")
+            continue
         if href.startswith(("/", "http://", "https://")) or ".." in Path(href).parts:
             raise ArtifactValidationError(f"Non-relative or escaping link in index.html: {href}")
         if not (run_dir / href).is_file():
             raise ArtifactValidationError(f"Broken relative link in index.html: {href}")
 
-    return {"run_id": run_dir.name, "index_html": str(index_file), "links": hrefs}
+    return {"run_id": run_dir.name, "index_html": str(index_file), "links": [href for href in hrefs if not href.startswith("#")]}
 
 
 def main(argv: list[str] | None = None) -> int:

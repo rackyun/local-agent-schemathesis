@@ -51,8 +51,16 @@ jobs:
           rd = Path(os.environ["RUN_DIR"])
           rd.mkdir(parents=True, exist_ok=True)
           rep_p = rd / "evidence" / "report.json"
-          rep = json.loads(rep_p.read_text(encoding="utf-8")) if rep_p.is_file() else {}
-          tc = rep.get("test_cases") or {}
+          try:
+              rep = json.loads(rep_p.read_text(encoding="utf-8"))
+          except (OSError, ValueError, RecursionError):
+              rep = None
+          tc = rep.get("test_cases") if isinstance(rep, dict) else None
+
+          def count(field):
+              value = tc.get(field) if isinstance(tc, dict) else None
+              return str(value) if type(value) is int and value >= 0 else "未知"
+
           links = [f'<li><a href="{html.escape(p)}">{html.escape(p)}</a></li>'
                    for p in ("schemathesis/index.html", "evidence/report.json", "evidence/events.ndjson", "evidence/test_regression.py")
                    if (rd / p).is_file()]
@@ -60,9 +68,9 @@ jobs:
               f'<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>API 测试报告 {html.escape(rd.name)}</title>'
               f'<body><h1>API 测试报告 ({html.escape(rd.name)})</h1>'
               f'<p>exit_code={html.escape(str(os.environ.get("ST_RC")))}, '
-              f'generated={html.escape(str(tc.get("generated")))}, '
-              f'with_failures={html.escape(str(tc.get("with_failures")))}, '
-              f'errored={html.escape(str(tc.get("errored")))}</p>'
+              f'generated={count("generated")}, '
+              f'with_failures={count("with_failures")}, '
+              f'errored={count("errored")}</p>'
               f'<ul>{"".join(links) or "<li>无可用产物</li>"}</ul></body></html>\n',
               encoding="utf-8",
           )
@@ -123,8 +131,16 @@ jobs:
           rd = Path(os.environ["RUN_DIR"])
           rd.mkdir(parents=True, exist_ok=True)
           rep_p = rd / "evidence" / "report.json"
-          rep = json.loads(rep_p.read_text(encoding="utf-8")) if rep_p.is_file() else {}
-          tc = rep.get("test_cases") or {}
+          try:
+              rep = json.loads(rep_p.read_text(encoding="utf-8"))
+          except (OSError, ValueError, RecursionError):
+              rep = None
+          tc = rep.get("test_cases") if isinstance(rep, dict) else None
+
+          def count(field):
+              value = tc.get(field) if isinstance(tc, dict) else None
+              return str(value) if type(value) is int and value >= 0 else "未知"
+
           links = [f'<li><a href="{html.escape(p)}">{html.escape(p)}</a></li>'
                    for p in ("schemathesis/index.html", "evidence/report.json", "evidence/events.ndjson", "evidence/test_regression.py")
                    if (rd / p).is_file()]
@@ -132,9 +148,9 @@ jobs:
               f'<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>API 测试报告 {html.escape(rd.name)}</title>'
               f'<body><h1>API 测试报告 ({html.escape(rd.name)})</h1>'
               f'<p>exit_code={html.escape(str(os.environ.get("ST_RC")))}, '
-              f'generated={html.escape(str(tc.get("generated")))}, '
-              f'with_failures={html.escape(str(tc.get("with_failures")))}, '
-              f'errored={html.escape(str(tc.get("errored")))}</p>'
+              f'generated={count("generated")}, '
+              f'with_failures={count("with_failures")}, '
+              f'errored={count("errored")}</p>'
               f'<ul>{"".join(links) or "<li>无可用产物</li>"}</ul></body></html>\n',
               encoding="utf-8",
           )

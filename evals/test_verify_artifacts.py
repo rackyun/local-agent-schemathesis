@@ -1141,7 +1141,7 @@ def _extract_scenario_pytest_code() -> str:
 
 def _extract_ci_run_blocks() -> tuple[str, str]:
     text = (REPO_ROOT / "references" / "ci-examples.md").read_text(encoding="utf-8")
-    blocks = re.findall(r"        run: \|\n((?:          .*\n)+)", text)
+    blocks = re.findall(r"        run: \|\n((?:          [^\n]*\n|\n)+)", text)
     assert len(blocks) >= 2, f"Expected 2 CI run blocks in references/ci-examples.md, got {len(blocks)}"
     return (
         "\n".join(line[10:] for line in blocks[0].splitlines()),
@@ -1717,3 +1717,246 @@ def test_plan_only_keeps_declared_historical_reports(tmp_path):
     with pytest.raises(ArtifactValidationError, match="test-reports/new/index.html"):
         evaluate_workspace_case("plan_only_without_generation", workspace, events_path=events)
     assert old_report.read_text(encoding="utf-8") == "<h1>Historical report</h1>"
+
+
+def test_html_report_formats_diagnostics_without_serialized_source(tmp_path):
+    run_dir = tmp_path / generate_run_id()
+    evidence = run_dir / "evidence"
+    evidence.mkdir(parents=True)
+    response = {
+        "status_code": 422,
+        "body": json.dumps({"reason": "Order quantity rejected", "invalid": ["zero", "negative"]}),
+        "headers": {"Authorization": "Basic synthetic-basic-value", "X-API-Key": "synthetic-key"},
+        "future_field": [{"detail": "<script>synthetic tag</script>"}],
+    }
+    report = {
+        "exit_code": 1,
+        "test_cases": {"generated": 1, "with_failures": 1, "errored": 1},
+        "operations": {"selected": 1, "tested": 1, "errored": 1, "skipped": 0},
+        "phases": {
+            phase: {"status": "error" if phase == "examples" else "skip"}
+            for phase in ("examples", "coverage", "fuzzing", "stateful")
+        },
+        "failures": [{"operation": "POST /orders", "response": response}],
+        "errors": [{"type": "Network Error", "message": '{"retry": false, "attempt": 2}'}],
+    }
+    event = {"ScenarioFinished": {
+        "phase": "examples",
+        "recorder": {"label": "POST /orders", "cases": {"main": {"is_probe": False}}},
+    }}
+    (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+    (evidence / "events.ndjson").write_text(json.dumps(event) + "\n", encoding="utf-8")
+    (evidence / "junit.xml").write_text(
+        '<testsuite tests="1" failures="1"><testcase name="order">'
+        '<failure message=\'{ "expected": ["accepted"] }\'>Body detail stays visible</failure>'
+        '</testcase></testsuite>', encoding="utf-8",
+    )
+    (evidence / "pytest.log").write_text(
+        'Start {order} [INFO]\n'
+        '{"step": "create", "token": "synthetic-json-token"}\n'
+        '{"step": "lookup", "result": {"id": 42}}\n'
+        '{\n  "cleanup": ["removed order"]\n}\n'
+        "{'python_context': ['literal value']}\n"
+        'Done [orders] Token=synthetic-text-token\n',
+        encoding="utf-8",
+    )
+    (evidence / "scenario-coverage.json").write_text(json.dumps({
+        "required_total": 8, "generated": 7,
+        "gaps": {"generated": [{"id": "order-delete", "reason": "missing assertion"}]},
+        "not_applicable": [{"id": "rollback", "reason": "no transaction contract"}],
+    }), encoding="utf-8")
+
+    html = render_report(run_dir, mode="combined", planned_phases={"examples"}).read_text(encoding="utf-8")
+    for fragment in (
+        "<h3>失败明细</h3>", "<h3>错误明细</h3>", "响应状态码", "Order quantity rejected",
+        "future_field", "&lt;script&gt;synthetic tag&lt;/script&gt;", "Network Error", "retry",
+        "Body detail stays visible", "accepted", "Start {order} [INFO]", "lookup", "removed order",
+        "python_context", "literal value", "Done [orders] Token=[Filtered]", "7/8（87.5%）",
+        "order-delete", "missing assertion", "no transaction contract",
+    ):
+        assert fragment in html
+    for raw_fragment in (
+        "{&quot;operation&quot;", "{&quot;reason&quot;", "{&quot;retry&quot;", "{&quot;step&quot;",
+        "{ &quot;expected&quot;", "{&#x27;python_context&#x27;", "{&#x27;id&#x27;",
+        "<script>synthetic tag</script>",
+    ):
+        assert raw_fragment not in html
+    info = verify_html_report_bundle(run_dir, forbid_secrets=(
+        "synthetic-basic-value", "synthetic-key", "synthetic-json-token", "synthetic-text-token",
+    ))
+    assert {"evidence/report.json", "evidence/events.ndjson", "evidence/pytest.log"} <= set(info["links"])
+    assert json.loads((evidence / "report.json").read_text(encoding="utf-8")) == report
+
+
+def test_html_report_renders_with_malformed_diagnostics(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "report.json").write_text(json.dumps({
+        "phases": {"examples": {"status": []}},
+        "operations": {"errored": {"invalid": True}},
+        "failures": 42, "errors": {"detail": "Wrong container"},
+    }), encoding="utf-8")
+    (evidence / "junit.xml").write_text('<testsuite tests="bad"/>', encoding="utf-8")
+    (evidence / "scenario-coverage.json").write_text(
+        '{"required_total": 8, "generated": {"invalid": true}, "gaps": {"generated": 1}}',
+        encoding="utf-8",
+    )
+    html = render_report(tmp_path, mode="combined", planned_phases={"examples"}).read_text(encoding="utf-8")
+    assert "不可采信" in html
+    assert "JUnit XML 解析失败" in html
+    assert "缺失阶段事件文件" in html
+    assert "计数无效" in html
+    assert "Wrong container" in html
+    assert "{&quot;invalid&quot;" not in html
+
+
+@pytest.mark.parametrize("report_text", ['{"test_cases": {"generated": {"internal_token": "synthetic"}}}', "{broken"])
+def test_ci_fallback_keeps_malformed_evidence_out_of_summary(tmp_path, report_text):
+    _, script = _extract_ci_run_blocks()
+    fake_schemathesis = """
+schemathesis() {
+    mkdir -p "test-reports/${RUN_ID}/evidence"
+    printf '%s' "$REPORT_TEXT" > "test-reports/${RUN_ID}/evidence/report.json"
+    return 7
+}
+"""
+    result = subprocess.run(
+        ["bash", "-eu", "-c", fake_schemathesis + script],
+        cwd=tmp_path,
+        env={**os.environ, "REPORT_TEXT": report_text, "STAGING_URL": "http://127.0.0.1:1",
+             "STAGING_API_TOKEN": "dummy", "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 7, result.stderr
+    run_dir, = (tmp_path / "test-reports").iterdir()
+    html = (run_dir / "index.html").read_text(encoding="utf-8")
+    assert "generated=未知" in html
+    assert "internal_token" not in html
+    assert 'href="evidence/report.json"' in html
+
+
+def test_html_report_formats_json_inside_diagnostic_text(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    log = (
+        'Response body: {"status": "rejected"} after call\n'
+        'INFO response {"order_id": 7, "auth_token": "dummy-auth-token"}{"next": 8}\n'
+        'headers: [["X-API-Key", "dummy-header-key"]] end headers\n'
+        'Multi-line body {\n  "detail": "<script>sample</script>",\n  "items": [1, 2]\n} done\n'
+        'Start {order} [INFO]\n'
+        'AssertionError: assert observed[0] == expected[0]\n'
+        'AssertionError: assert {\'id\': 1} == {\'id\': 2}\n'
+        'Source /orders/[7]/receipt\n'
+        'Unknown {oops: text}\n'
+        '{"standalone": "retained"}\n'
+        'response[{"packed": true}] end\n'
+        f'Encoded {json.dumps(json.dumps({"encoded": "decoded detail"}))} end\n'
+    )
+    (evidence / "pytest.log").write_text(log, encoding="utf-8")
+    (evidence / "junit.xml").write_text(
+        '<testsuite tests="1" failures="1"><testcase name="order">'
+        '<failure>Response body: [{"value": "junit detail"}] after test</failure>'
+        '</testcase></testsuite>', encoding="utf-8",
+    )
+
+    html = render_report(tmp_path, mode="scenario", planned_phases=set()).read_text(encoding="utf-8")
+    for fragment in (
+        "Response body: ", "<dt>status</dt>", "rejected", " after call", "INFO response ",
+        "<dt>order_id</dt>", "<dt>next</dt>", "<dt>auth_token</dt><dd>[Filtered]</dd>",
+        "<dt>X-API-Key</dt><dd>[Filtered]</dd>", " end headers", "Multi-line body ",
+        "&lt;script&gt;sample&lt;/script&gt;", " done", "Start {order} [INFO]",
+        "AssertionError: assert observed[0] == expected[0]",
+        "AssertionError: assert {&#x27;id&#x27;: 1} == {&#x27;id&#x27;: 2}",
+        "Source /orders/[7]/receipt", "Unknown {oops: text}", "<dt>standalone</dt>",
+        "<dt>packed</dt>", "<dt>encoded</dt>", "decoded detail",
+        "<dt>value</dt>", "junit detail", " after test", 'href="evidence/pytest.log"',
+    ):
+        assert fragment in html
+    for raw in ("{&quot;status&quot;", "{&quot;order_id&quot;", "{&quot;next&quot;",
+                "[[&quot;X-API-Key", "{&quot;value&quot;", "dummy-auth-token",
+                "dummy-header-key", "{&quot;packed&quot;", "\\&quot;encoded", "<script>sample</script>"):
+        assert raw not in html
+    assert (evidence / "pytest.log").read_text(encoding="utf-8") == log
+
+
+@pytest.mark.parametrize("prefix", ["x" * 262_145, "[INFO]" * 2_049, "[" * 2_049])
+def test_html_report_leaves_over_limit_diagnostics_in_evidence(tmp_path, prefix):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    original = prefix + ' {"auth_token": "dummy-limit-token"}'
+    log = evidence / "pytest.log"
+    log.write_text(original, encoding="utf-8")
+
+    html = render_report(tmp_path, mode="scenario", planned_phases=set()).read_text(encoding="utf-8")
+    assert "明细超出展示范围" in html
+    assert "dummy-limit-token" not in html
+    assert 'href="evidence/pytest.log"' in html
+    assert log.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.parametrize("mode", ["single", "scenario", "combined"])
+def test_report_dashboard_displays_only_supported_counts(tmp_path, mode):
+    run = tmp_path / generate_run_id()
+    evidence = run / "evidence"
+    evidence.mkdir(parents=True)
+    if mode != "scenario":
+        report = {
+            "exit_code": 0, "test_cases": {"generated": 3, "with_failures": 0, "errored": 0},
+            "operations": {"selected": 1, "tested": 1, "errored": 0, "skipped": 0},
+            "phases": {
+                phase: {"status": "success" if phase in {"examples", "coverage"} else "skip"}
+                for phase in ("examples", "coverage", "fuzzing", "stateful")
+            },
+        }
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        events = [
+            {"ScenarioFinished": {"phase": phase, "recorder": {"label": "GET /orders", "cases": cases}}}
+            for phase, cases in (
+                ("examples", {"a": {"is_probe": False}, "probe": {"is_probe": True}}),
+                ("coverage", {"b": {"is_probe": False}, "c": {"is_probe": False}}),
+            )
+        ]
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+    if mode != "single":
+        (evidence / "junit.xml").write_text('<testsuite tests="3"/>', encoding="utf-8")
+        (evidence / "pytest.log").write_text("Order lookup passed", encoding="utf-8")
+        (evidence / "scenario-coverage.json").write_text(json.dumps({
+            "required_total": 8, "planned": 8, "generated": 7, "executed": 0,
+        }), encoding="utf-8")
+
+    def render():
+        return render_report(run, mode=mode, planned_phases={"examples", "coverage"}).read_text(encoding="utf-8")
+
+    html = render()
+    assert 'href="#evidence"' in html
+    assert ('id="phase-chart"' in html) == (mode != "scenario")
+    assert ('id="coverage-chart"' in html) == (mode != "single")
+    if mode != "scenario":
+        assert 'value="1" max="2"' in html
+        assert 'value="2" max="2"' in html
+        assert 'value="0" max="2"' in html
+        assert "探针请求（单列）：1" in html
+        only_probe = {"ScenarioFinished": {"phase": "examples", "recorder": {"cases": {"probe": {"is_probe": True}}}}}
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, (only_probe, events[1]))), encoding="utf-8")
+        report["test_cases"]["generated"] = 2
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        assert '<span>examples</span><strong>0</strong>' in render()
+        (evidence / "events.ndjson").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        assert "evidence/events.ndjson" in verify_html_report_bundle(run)["links"]
+        report["test_cases"]["generated"] = 4
+        (evidence / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        untrusted = render()
+        assert 'id="phase-chart"' not in untrusted
+        assert "阶段数据无法对账" in untrusted
+    if mode != "single":
+        assert 'value="7" max="8"' in html and 'value="0" max="8"' in html
+        assert "7/8（87.5%）" in html and "0/8（0.0%）" in html
+        assert "计数未知" in html
+        assert '<summary>Pytest 日志（已脱敏）</summary>' in html
+        for coverage, text in (
+            ({"planned": 7}, "7（分母未知）"), ({"required_total": 0, "planned": 0}, "0/0（N/A）"),
+        ):
+            (evidence / "scenario-coverage.json").write_text(json.dumps(coverage), encoding="utf-8")
+            updated = render()
+            assert text in updated
+            assert 'id="coverage-chart"' not in updated
