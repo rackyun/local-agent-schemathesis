@@ -6,9 +6,10 @@ connections: [agent-prompts, test-report]
 # 场景化多接口测试
 
 1. 新场景先准备 OpenAPI、测试目标和可读取的技术设计文档。Agent 先查工作区和用户已给资料，复用可读取且覆盖测试目标的设计。
-2. Agent 输出 `scenarios/<name>.scenario.yaml` 草稿，请用户确认业务分支、操作顺序、传参、断言和清理。用户修改后重新确认。用户确认当前草稿后，再生成 `tests/test_scenario_<name>.py`。
+2. 若同时开展 Schemathesis 与多接口联合测试，在生成配置与场景草稿前，先按 [统一测试计划](case-volume.md#统一测试计划) 输出范围、Schemathesis 操作预算/阶段与 Agent 逻辑覆盖/去重用例估算（计划直接作为生成依据，无需新增一次确认；若用户只要计划，输出后停止不生成）。
+3. Agent 输出 `scenarios/<name>.scenario.yaml` 草稿，请用户确认业务分支、操作顺序、传参、断言和清理。用户修改后重新确认。用户确认当前草稿后，再生成 `tests/test_scenario_<name>.py`。
 
-输入规则用于生成新场景。已有 YAML 保留原有结构和用法，已生成的 pytest 仍可直接运行。Schemathesis 单接口测试照原流程运行。
+输入规则用于生成新场景与联合测试计划。资料齐全且仅要求多接口业务场景 YAML 时，不额外生成 Schemathesis 配置或计划。已有 YAML 保留原有结构和用法，已生成的 pytest 仍可直接运行。Schemathesis 单接口测试照原流程运行。
 
 ## 技术设计清单
 
@@ -46,7 +47,7 @@ connections: [agent-prompts, test-report]
 
 ## 覆盖矩阵
 
-先按 [场景提示词第 6 节](agent-prompts.md#6-generate-a-multi-operation-scenario) 盘点契约，再把 `coverage` 加到草稿中。它可附加于既有 YAML，旧单路径的顶层 `steps`、`asserts`、`cleanup` 保持原义。为旧单路径补算覆盖时可给整条链路分配一个 case ID，无需改写步骤。没有覆盖矩阵时先补盘点，勿用现有用例数推算覆盖。
+先按 [场景提示词第 6 节](agent-prompts.md#6-generate-a-multi-operation-scenario) 盘点契约（联合测试先输出 [统一测试计划](case-volume.md#统一测试计划) 并预估去重用例数与 `N`、`pending`、`not_applicable`），再把 `coverage` 加到草稿中。它可附加于既有 YAML，旧单路径的顶层 `steps`、`asserts`、`cleanup` 保持原义。为旧单路径补算覆盖时可给整条链路分配一个 case ID，无需改写步骤。没有覆盖矩阵时先补盘点，勿用现有用例数推算覆盖。
 
 以下为与下方四条最小用例对应的模拟契约切片，只列该切片确认的八个预期。若实际契约另有下限、上限外输入或失败后状态规则，应继续枚举并补用例。每项 `source` 记录设计文档及章节和/或具体 OpenAPI 操作，涉及两者时同时列出。每条见证引用一个 case ID、步骤和该步骤的具体断言，可在实际 pytest 中按该用例和断言定位。同一用例可见证多项逻辑。一个逻辑 ID 下的见证全部必要。
 
@@ -284,13 +285,28 @@ def test_get_deleted_order(orders_api, quantity):
 
 ## 运行与鉴权
 
-在测试环境设置 `API_BASE_URL` 和 `API_TOKEN`，令牌从环境传入。pytest 使用 `requests` 执行已确认的场景。Schemathesis 4.34.3 继续用 fuzzing 生成单操作用例，OpenAPI 含可用 links 时也可运行 stateful。
+在测试环境设置 `API_BASE_URL` 和 `API_TOKEN`，令牌从环境传入。手写/生成的 `tests/test_scenario_*.py` 保留在原位不移动；实际执行时使用唯一的 `RUN_ID` 将 JUnit XML、日志和 Schemathesis 证据写入 `test-reports/<run-id>/` 并渲染可离线打开的 `test-reports/<run-id>/index.html`（联合测试共用同一 `RUN_ID`）。
 
 ```bash
-pytest -q tests/test_scenario_create_then_get_order.py
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+mkdir -p "test-reports/${RUN_ID}/evidence"
 
+PY_RC=0
+pytest -q tests/test_scenario_create_then_get_order.py \
+  --junitxml="test-reports/${RUN_ID}/evidence/junit.xml" > "test-reports/${RUN_ID}/evidence/pytest.log" 2>&1 || PY_RC=$?
+
+ST_RC=0
 uvx schemathesis@4.34.3 run openapi.yaml --url "$API_BASE_URL" \
-  -H "Authorization: Bearer ${API_TOKEN}" --phases=fuzzing,stateful
+  -H "Authorization: Bearer ${API_TOKEN}" --phases=fuzzing,stateful \
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode combined --planned-phases fuzzing,stateful \
+  --schemathesis-exit-code "$ST_RC" --pytest-exit-code "$PY_RC"
+(exit $(( PY_RC != 0 ? PY_RC : ST_RC )))
 ```
 
 Schemathesis 保存的 crash 文件会把 Authorization 写成 `[Filtered]`。用 `replay` 重放已保存的 crash 文件时，重传原测试的凭证。

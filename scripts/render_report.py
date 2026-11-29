@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Render an offline, self-contained HTML test report under test-reports/<run-id>/index.html."""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import re
+import sys
+import uuid
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EVALS_DIR = REPO_ROOT / "evals"
+if str(EVALS_DIR) not in sys.path:
+    sys.path.insert(0, str(EVALS_DIR))
+
+from verify_artifacts import reconcile_schemathesis_report  # noqa: E402
+
+_SECRET_PATTERNS = [
+    (re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"']+"), r"\1[Filtered]"),
+    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._\-+=]+"), r"\1[Filtered]"),
+    (re.compile(r"(?i)(Authorization\s*:\s*Basic\s+)[^\s\"']+"), r"\1[Filtered]"),
+    (re.compile(r"(?i)((?:X-API-Key|Api-Key|X-Auth-Token)\s*:\s*)[^\s\"']+"), r"\1[Filtered]"),
+    (re.compile(r"(?i)((?:API_TOKEN|TOKEN|PASSWORD|SECRET|API_KEY)\s*=\s*)[^\s\"']+"), r"\1[Filtered]"),
+]
+
+_STATUS_LABELS = {
+    "passed": ("通过", "ok"),
+    "errored": ("错误", "err"),
+    "not_executed": ("未执行（空跑）", "warn"),
+    "skipped": ("跳过", "warn"),
+    "partial": ("部分完成", "warn"),
+    "untrusted": ("不可采信", "err"),
+    "missing": ("缺失", "err"),
+}
+
+_STATUS_SEVERITY = {
+    "untrusted": 6,
+    "errored": 5,
+    "missing": 4,
+    "partial": 3,
+    "not_executed": 2,
+    "skipped": 1,
+    "passed": 0,
+}
+
+
+def _combine_status_keys(statuses: list[str]) -> str:
+    """Return the most severe status across evidence tracks without downgrading errors/empty/untrusted."""
+    valid = [s for s in statuses if s in _STATUS_SEVERITY]
+    if not valid:
+        return "missing"
+    return max(valid, key=lambda s: _STATUS_SEVERITY[s])
+
+
+def _extract_required_total(cov_json: dict[str, Any]) -> tuple[int | None, str]:
+    """Return (fixed denominator or None, human note) without fabricating N=0."""
+    if "required_total" in cov_json:
+        raw = cov_json["required_total"]
+        key_name = "required_total"
+    elif "n" in cov_json:
+        raw = cov_json["n"]
+        key_name = "n"
+    else:
+        return None, "分母未知（未提供 required_total）"
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw, f"固定分母 N={raw}"
+    return None, f"分母未知（{key_name} 非有效非负整数）"
+
+
+def _has_coverage_gap(cov_json: dict[str, Any], req_total: int | None) -> bool:
+    if req_total is None or req_total == 0:
+        return True
+    raw_gaps = cov_json.get("gaps")
+    if isinstance(raw_gaps, dict) and any(raw_gaps.get(k) for k in ("planned", "generated", "executed", "passed")):
+        return True
+    if isinstance(raw_gaps, list) and raw_gaps:
+        return True
+    for k in ("planned", "generated", "executed", "passed"):
+        val = cov_json.get(k, 0)
+        if not isinstance(val, int) or isinstance(val, bool) or val < req_total:
+            return True
+    return False
+
+
+def generate_run_id() -> str:
+    """Return a collision-resistant UTC timestamp + hex suffix run ID."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{ts}-{uuid.uuid4().hex[:6]}"
+
+
+def sanitize_text(value: Any) -> str:
+    """Redact credentials and coerce to plain string before HTML escaping."""
+    text = "" if value is None else str(value)
+    for pattern, repl in _SECRET_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+
+def esc(value: Any) -> str:
+    return html.escape(sanitize_text(value), quote=True)
+
+
+def _load_json_safe(path: Path) -> tuple[Any | None, str | None]:
+    if not path.is_file():
+        return None, f"缺失文件：{path.name}"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")), None
+    except (OSError, json.JSONDecodeError) as exc:
+        return None, f"解析失败（{path.name}）：{exc}"
+
+
+def _parse_junit_xml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"present": False, "error": f"缺失文件：{path.name}", "cases": []}
+    try:
+        root = ET.fromstring(path.read_text(encoding="utf-8"))
+    except (OSError, ET.ParseError) as exc:
+        return {"present": False, "error": f"JUnit XML 解析失败：{exc}", "cases": []}
+
+    suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+    total = failures = errors = skipped = 0
+    duration = 0.0
+    cases: list[dict[str, Any]] = []
+
+    for suite in suites:
+        total += int(suite.attrib.get("tests", 0) or 0)
+        failures += int(suite.attrib.get("failures", 0) or 0)
+        errors += int(suite.attrib.get("errors", 0) or 0)
+        skipped += int(suite.attrib.get("skipped", 0) or 0)
+        duration += float(suite.attrib.get("time", 0.0) or 0.0)
+        for tc in suite.findall("testcase"):
+            name = tc.attrib.get("name", "<unknown>")
+            cls = tc.attrib.get("classname", "")
+            t = tc.attrib.get("time", "0")
+            fail_el = tc.find("failure")
+            err_el = tc.find("error")
+            skip_el = tc.find("skipped")
+            if fail_el is not None:
+                st = "失败"
+                detail = fail_el.attrib.get("message") or (fail_el.text or "")
+            elif err_el is not None:
+                st = "错误"
+                detail = err_el.attrib.get("message") or (err_el.text or "")
+            elif skip_el is not None:
+                st = "跳过"
+                detail = skip_el.attrib.get("message") or (skip_el.text or "")
+            else:
+                st = "通过"
+                detail = ""
+            cases.append(
+                {
+                    "classname": cls,
+                    "name": name,
+                    "time": t,
+                    "status": st,
+                    "detail": detail,
+                }
+            )
+
+    if total == 0 and cases:
+        total = len(cases)
+    passed = max(0, total - failures - errors - skipped)
+    return {
+        "present": True,
+        "error": None,
+        "tests": total,
+        "passed": passed,
+        "failures": failures,
+        "errors": errors,
+        "skipped": skipped,
+        "time": round(duration, 3),
+        "cases": cases,
+    }
+
+
+def _collect_existing_links(run_dir: Path) -> list[tuple[str, str]]:
+    """Return (relative_href, label) only for deliverable files that exist on disk."""
+    candidates = [
+        ("schemathesis/index.html", "Schemathesis 原生 HTML 报告"),
+        ("evidence/report.json", "Schemathesis 结构化 JSON 报告"),
+        ("evidence/events.ndjson", "Schemathesis NDJSON 阶段事件"),
+        ("evidence/test_regression.py", "Schemathesis 生成的 pytest 复现文件"),
+        ("evidence/junit.xml", "Pytest JUnit XML 证据"),
+        ("evidence/pytest.log", "Pytest 执行日志"),
+        ("evidence/scenario-coverage.json", "多接口场景逻辑覆盖数据"),
+    ]
+    return [(rel, label) for rel, label in candidates if (run_dir / rel).is_file()]
+
+
+def _render_badge(status_key: str, custom_label: str | None = None) -> str:
+    label, cls = _STATUS_LABELS.get(status_key, ("未知", "warn"))
+    if custom_label:
+        label = custom_label
+    return f'<span class="badge badge-{cls}">{esc(label)}</span>'
+
+
+def render_report(
+    run_dir: Path,
+    *,
+    mode: str,
+    planned_phases: set[str],
+    title: str | None = None,
+    schemathesis_exit_code: int | None = None,
+    pytest_exit_code: int | None = None,
+    max_examples: str | None = None,
+) -> Path:
+    """Build test-reports/<run-id>/index.html from whatever evidence exists in run_dir."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    evidence_dir = run_dir / "evidence"
+    run_id = run_dir.name
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    report_json, json_err = _load_json_safe(evidence_dir / "report.json")
+    ndjson_path = evidence_dir / "events.ndjson"
+    ndjson_lines = (
+        ndjson_path.read_text(encoding="utf-8").splitlines()
+        if ndjson_path.is_file()
+        else []
+    )
+    ndjson_missing = not ndjson_path.is_file()
+
+    st_summary: dict[str, Any] | None = None
+    if mode in {"single", "combined"} or report_json is not None or not ndjson_missing:
+        if report_json is not None:
+            st_summary = reconcile_schemathesis_report(
+                report_json, ndjson_lines, planned_phases=planned_phases
+            )
+        else:
+            st_summary = {
+                "status": "missing",
+                "trustworthy": False,
+                "reconciled": False,
+                "exit_code": schemathesis_exit_code,
+                "generated": None,
+                "with_failures": None,
+                "errored": None,
+                "main_cases_by_phase": {},
+                "main_cases_total": 0,
+                "probes_total": 0,
+                "shrinking": "unknown",
+                "skip_reasons": [],
+                "evidence_issues": [json_err or "缺少 report.json"],
+            }
+
+    junit_info = (
+        _parse_junit_xml(evidence_dir / "junit.xml")
+        if mode in {"scenario", "combined"} or (evidence_dir / "junit.xml").is_file()
+        else None
+    )
+    cov_json, cov_err = (
+        _load_json_safe(evidence_dir / "scenario-coverage.json")
+        if (evidence_dir / "scenario-coverage.json").is_file()
+        else (None, None)
+    )
+    pytest_log_path = evidence_dir / "pytest.log"
+    pytest_log_text = (
+        pytest_log_path.read_text(encoding="utf-8", errors="replace")
+        if pytest_log_path.is_file()
+        else None
+    )
+
+    # Compute per-track status and keep the most severe status at page header.
+    st_status: str | None = None
+    if st_summary is not None:
+        st_status = st_summary["status"]
+        if st_status == "passed" and not st_summary["trustworthy"]:
+            st_status = "untrusted"
+
+    py_status: str | None = None
+    if junit_info is not None or cov_json is not None or cov_err is not None:
+        if cov_err:
+            py_status = "untrusted"
+        elif junit_info is None or not junit_info["present"]:
+            py_status = "missing"
+        elif junit_info["errors"] > 0:
+            py_status = "errored"
+        elif junit_info["tests"] == 0 and pytest_exit_code in (None, 0, 5):
+            py_status = "not_executed"
+        elif junit_info["failures"] > 0 or (pytest_exit_code not in (None, 0)):
+            py_status = "partial"
+        elif junit_info["skipped"] > 0:
+            py_status = "skipped"
+        elif isinstance(cov_json, dict):
+            req_total, _ = _extract_required_total(cov_json)
+            has_gap = _has_coverage_gap(cov_json, req_total)
+            if cov_json.get("claimed_overall_met") is True and (
+                cov_json.get("pending") or cov_json.get("cleanup_failed") or has_gap
+            ):
+                py_status = "untrusted"
+            elif cov_json.get("pending") or cov_json.get("cleanup_failed") or has_gap:
+                py_status = "partial"
+            else:
+                py_status = "passed"
+        else:
+            py_status = "passed"
+
+    track_statuses = [s for s in (st_status, py_status) if s is not None]
+    overall_key = _combine_status_keys(track_statuses)
+
+    track_badges: list[str] = []
+    if st_status is not None:
+        track_badges.append(f"<span><strong>Schemathesis:</strong> {_render_badge(st_status)}</span>")
+    if py_status is not None:
+        track_badges.append(f"<span><strong>Pytest 场景:</strong> {_render_badge(py_status)}</span>")
+
+    existing_links = _collect_existing_links(run_dir)
+    missing_notes: list[str] = []
+    if mode in {"single", "combined"}:
+        if not (run_dir / "schemathesis" / "index.html").is_file():
+            missing_notes.append("schemathesis/index.html（未生成原生 HTML 报告）")
+        if json_err:
+            missing_notes.append(f"evidence/report.json（{json_err}）")
+        if ndjson_missing:
+            missing_notes.append("evidence/events.ndjson（缺失阶段事件文件，无法分阶段对账）")
+    if mode in {"scenario", "combined"}:
+        if junit_info and not junit_info["present"]:
+            missing_notes.append(f"evidence/junit.xml（{junit_info['error']}）")
+        if not pytest_log_path.is_file():
+            missing_notes.append("evidence/pytest.log（未提供原始运行日志）")
+
+    # Build HTML sections
+    parts: list[str] = []
+    report_title = title or f"API 测试分析报告 ({run_id})"
+    parts.append(
+        f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(report_title)}</title>
+<style>
+  :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --border:#e2e8f0;
+           --ok:#166534; --ok-bg:#dcfce7; --warn:#92400e; --warn-bg:#fef3c7; --err:#991b1b; --err-bg:#fee2e2; --link:#1d4ed8; }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin:0; padding:24px; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
+  .container {{ max-width:1080px; margin:0 auto; }}
+  .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px 20px; margin-bottom:16px; }}
+  h1 {{ margin:0 0 8px; font-size:22px; }}
+  h2 {{ margin:0 0 12px; font-size:16px; border-bottom:1px solid var(--border); padding-bottom:6px; }}
+  .meta {{ color:var(--muted); font-size:13px; display:flex; flex-wrap:wrap; gap:16px; }}
+  .badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; }}
+  .badge-ok {{ background:var(--ok-bg); color:var(--ok); }}
+  .badge-warn {{ background:var(--warn-bg); color:var(--warn); }}
+  .badge-err {{ background:var(--err-bg); color:var(--err); }}
+  table {{ width:100%; border-collapse:collapse; margin-top:8px; font-size:13px; }}
+  th, td {{ border:1px solid var(--border); padding:8px 10px; text-align:left; vertical-align:top; }}
+  th {{ background:#f1f5f9; font-weight:600; }}
+  pre {{ background:#0f172a; color:#f8fafc; padding:12px; border-radius:6px; overflow-x:auto; font-size:12px; white-space:pre-wrap; word-break:break-word; }}
+  a {{ color:var(--link); text-decoration:none; }}
+  a:hover {{ text-decoration:underline; }}
+  ul {{ margin:6px 0; padding-left:20px; }}
+  .muted {{ color:var(--muted); }}
+</style>
+</head>
+<body>
+<div class="container">
+  <div class="card">
+    <h1>{esc(report_title)} {_render_badge(overall_key)}</h1>
+    <div class="meta">
+      <span><strong>Run ID:</strong> <code>{esc(run_id)}</code></span>
+      <span><strong>模式:</strong> {esc(mode)}</span>
+      <span><strong>生成时间:</strong> {esc(generated_at)}</span>
+      <span><strong>计划阶段:</strong> {esc(", ".join(sorted(planned_phases)) or "无")}</span>
+      {f'<span><strong>max-examples:</strong> {esc(max_examples)}</span>' if max_examples else ''}
+      {''.join(track_badges)}
+    </div>
+  </div>"""
+    )
+
+    # Deliverable links & missing evidence
+    links_html = (
+        "".join(f'<li><a href="{esc(href)}">{esc(label)}</a> (<code>{esc(href)}</code>)</li>' for href, label in existing_links)
+        or '<li class="muted">本轮无额外可链接证据文件</li>'
+    )
+    missing_html = (
+        "".join(f"<li>{esc(m)}</li>" for m in missing_notes)
+        if missing_notes
+        else '<li class="muted">无缺失预期产物</li>'
+    )
+    parts.append(
+        f"""  <div class="card">
+    <h2>本轮产物与证据导航（相对路径）</h2>
+    <ul>{links_html}</ul>
+    <p class="muted" style="margin:10px 0 4px;"><strong>缺失或未生成项：</strong></p>
+    <ul>{missing_html}</ul>
+  </div>"""
+    )
+
+    # Schemathesis section
+    if st_summary is not None:
+        phases_dict = report_json.get("phases", {}) if isinstance(report_json, dict) else {}
+        ops_dict = report_json.get("operations", {}) if isinstance(report_json, dict) else {}
+        phase_rows = []
+        for ph in ("examples", "coverage", "fuzzing", "stateful"):
+            ph_info = phases_dict.get(ph, {}) if isinstance(phases_dict, dict) else {}
+            ph_status = ph_info.get("status", "缺失") if isinstance(ph_info, dict) else "缺失"
+            skip_reason = ph_info.get("skip_reason") if isinstance(ph_info, dict) else None
+            main_cnt = st_summary["main_cases_by_phase"].get(ph, 0)
+            phase_rows.append(
+                f"<tr><td><code>{esc(ph)}</code></td><td>{esc(ph_status)}</td>"
+                f"<td>{esc(skip_reason or '—')}</td><td>{esc(main_cnt)}</td></tr>"
+            )
+        issues_html = (
+            "".join(f"<li>{esc(i)}</li>" for i in st_summary.get("evidence_issues", []))
+            or '<li class="muted">无对账或字段异常</li>'
+        )
+
+        # Failure & error details
+        detail_blocks: list[str] = []
+        if isinstance(report_json, dict):
+            for fail in report_json.get("failures", []) or []:
+                if isinstance(fail, dict):
+                    detail_blocks.append(f"<li><strong>Failure:</strong> {esc(json.dumps(fail, ensure_ascii=False))}</li>")
+            for err in report_json.get("errors", []) or []:
+                if isinstance(err, dict):
+                    detail_blocks.append(f"<li><strong>Error:</strong> {esc(json.dumps(err, ensure_ascii=False))}</li>")
+        failures_html = f"<ul>{''.join(detail_blocks)}</ul>" if detail_blocks else '<p class="muted">无结构化失败或错误明细</p>'
+
+        parts.append(
+            f"""  <div class="card">
+    <h2>Schemathesis 契约与模糊测试判定 {_render_badge(st_summary['status'])}</h2>
+    <table>
+      <tr><th>指标</th><th>值</th><th>说明</th></tr>
+      <tr><td>退出码 (exit_code)</td><td><code>{esc(st_summary['exit_code'])}</code></td><td>状态以已核对证据为准（不单凭退出码判定）</td></tr>
+      <tr><td>可信与对账</td><td>trustworthy={esc(st_summary['trustworthy'])}, reconciled={esc(st_summary['reconciled'])}</td><td>非探针合计 {esc(st_summary['main_cases_total'])} vs JSON generated {esc(st_summary['generated'])}</td></tr>
+      <tr><td>主用例 / 失败 / 错误</td><td>generated={esc(st_summary['generated'])}, with_failures={esc(st_summary['with_failures'])}, errored={esc(st_summary['errored'])}</td><td>探针请求（单列）：{esc(st_summary['probes_total'])}</td></tr>
+      <tr><td>操作覆盖</td><td>selected={esc(ops_dict.get('selected'))}, tested={esc(ops_dict.get('tested'))}, errored={esc(ops_dict.get('errored'))}, skipped={esc(ops_dict.get('skipped'))}</td><td>跳过原因：{esc(st_summary['skip_reasons'] or '无')}</td></tr>
+      <tr><td>失败缩减（shrinking）</td><td><code>{esc(st_summary['shrinking'])}</code></td><td>仅在完整通过且对账一致时记 0，其余为 unknown</td></tr>
+    </table>
+    <table>
+      <tr><th>阶段</th><th>状态</th><th>skip_reason</th><th>NDJSON 非探针主用例数</th></tr>
+      {''.join(phase_rows)}
+    </table>
+    <p style="margin:10px 0 4px;"><strong>证据核验问题：</strong></p>
+    <ul>{issues_html}</ul>
+    <p style="margin:10px 0 4px;"><strong>失败与错误明细（已脱敏）：</strong></p>
+    {failures_html}
+  </div>"""
+        )
+
+    # Pytest / Multi-operation section
+    if junit_info is not None or cov_json is not None or pytest_log_text is not None:
+        tc_rows: list[str] = []
+        if junit_info and junit_info["present"]:
+            for c in junit_info["cases"]:
+                tc_rows.append(
+                    f"<tr><td><code>{esc(c['name'])}</code></td><td>{esc(c['status'])}</td>"
+                    f"<td>{esc(c['time'])}s</td><td>{esc(c['detail'] or '—')}</td></tr>"
+                )
+            junit_summary = (
+                f"tests={junit_info['tests']}, passed={junit_info['passed']}, "
+                f"failures={junit_info['failures']}, errors={junit_info['errors']}, "
+                f"skipped={junit_info['skipped']}, time={junit_info['time']}s"
+            )
+            if pytest_exit_code is not None:
+                junit_summary += f", exit_code={pytest_exit_code}"
+        else:
+            junit_summary = junit_info["error"] if junit_info else "未提供 JUnit XML"
+
+        cov_html = ""
+        if isinstance(cov_json, dict):
+            n_val, den_note = _extract_required_total(cov_json)
+            raw_gaps = cov_json.get("gaps")
+            cov_rows = []
+            for label_key, title_zh in (
+                ("planned", "计划"),
+                ("generated", "已生成"),
+                ("executed", "已执行"),
+                ("passed", "已通过"),
+            ):
+                cnt = cov_json.get(label_key, 0)
+                if n_val is None:
+                    ratio_cell = f"{cnt}（分母未知）"
+                elif n_val == 0:
+                    ratio_cell = f"{cnt}/0（N/A）"
+                else:
+                    pct = f"{(cnt / n_val) * 100:.1f}%"
+                    ratio_cell = f"{cnt}/{n_val}（{pct}）"
+                if isinstance(raw_gaps, dict):
+                    gaps_list = raw_gaps.get(label_key, [])
+                elif isinstance(raw_gaps, list) and label_key in {"generated", "executed", "passed"}:
+                    gaps_list = raw_gaps
+                else:
+                    gaps_list = []
+                cov_rows.append(
+                    f"<tr><td>{esc(title_zh)}</td><td>{esc(ratio_cell)}</td>"
+                    f"<td>{esc(', '.join(str(g) for g in gaps_list) if gaps_list else '无')}</td></tr>"
+                )
+            cov_html = (
+                f"<p><strong>场景逻辑覆盖（{esc(den_note)}）：</strong></p>"
+                f"<table><tr><th>阶段</th><th>数量与比例</th><th>缺口逻辑 ID</th></tr>{''.join(cov_rows)}</table>"
+                f"<p><strong>待确认 (pending)：</strong> {esc(cov_json.get('pending') or '无')} ｜ "
+                f"<strong>不适用 (not_applicable)：</strong> {esc(cov_json.get('not_applicable') or '无')}</p>"
+            )
+        elif cov_err:
+            cov_html = f"<p class='badge badge-err'>{esc(cov_err)}</p>"
+
+        log_html = f"<p><strong>Pytest 日志摘要（已脱敏）：</strong></p><pre>{esc(pytest_log_text)}</pre>" if pytest_log_text else ""
+
+        parts.append(
+            f"""  <div class="card">
+    <h2>多接口 pytest 场景结果</h2>
+    <p><strong>执行摘要：</strong> {esc(junit_summary)}</p>
+    {f'<table><tr><th>用例</th><th>结果</th><th>耗时</th><th>详情（已脱敏）</th></tr>{"".join(tc_rows)}</table>' if tc_rows else ''}
+    {cov_html}
+    {log_html}
+  </div>"""
+        )
+
+    parts.append("</div>\n</body>\n</html>\n")
+    out_file = run_dir / "index.html"
+    out_file.write_text("\n".join(parts), encoding="utf-8")
+    return out_file
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Render unified offline HTML test report under test-reports/<run-id>/index.html."
+    )
+    parser.add_argument("--new-run-id", action="store_true", help="Print a unique UTC run-id and exit.")
+    parser.add_argument("--run-dir", type=Path, default=None, help="Target test-reports/<run-id> directory.")
+    parser.add_argument("--output-root", type=Path, default=Path("test-reports"))
+    parser.add_argument("--run-id", type=str, default=None)
+    parser.add_argument("--mode", choices=["single", "scenario", "combined"], default="single")
+    parser.add_argument("--planned-phases", type=str, default="examples,coverage,fuzzing")
+    parser.add_argument("--title", type=str, default=None)
+    parser.add_argument("--schemathesis-exit-code", type=int, default=None)
+    parser.add_argument("--pytest-exit-code", type=int, default=None)
+    parser.add_argument("--max-examples", type=str, default=None)
+    args = parser.parse_args(argv)
+
+    if args.new_run_id:
+        print(generate_run_id())
+        return 0
+
+    run_dir = args.run_dir or (args.output_root / (args.run_id or generate_run_id()))
+    planned = {p.strip() for p in args.planned_phases.split(",") if p.strip()}
+    out = render_report(
+        run_dir,
+        mode=args.mode,
+        planned_phases=planned,
+        title=args.title,
+        schemathesis_exit_code=args.schemathesis_exit_code,
+        pytest_exit_code=args.pytest_exit_code,
+        max_examples=args.max_examples,
+    )
+    print(str(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

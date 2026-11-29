@@ -5,14 +5,59 @@ connections: [case-volume, agent-prompts, ci-examples]
 
 # Test Analysis Report
 
-测试完成后，本地 Agent **必须**输出一份结构化分析报告。不要只丢原始日志。
+测试完成后，本地 Agent **必须**输出一份可离线打开的结构化 HTML 分析报告（[统一目录规范](#统一-html-报告目录与渲染规范)），不要只丢原始日志。
+
+## 统一 HTML 报告目录与渲染规范
+
+每次实际执行测试（单接口 Schemathesis、多接口 pytest 场景、联合测试），均在**被测项目根目录**创建本轮唯一目录 `test-reports/<run-id>/`（联合测试共用同一个 `<run-id>`）：
+
+- **Run ID 生成**：推荐使用可读 UTC 时间戳加唯一后缀（如 `20261129T025200Z-a1b2c3`，可由 `python3 scripts/render_report.py --new-run-id` 生成），确保连续或并发执行互不覆盖。
+- **目录布局**：
+  - `test-reports/<run-id>/index.html`：主分析报告入口（中文或项目语言，内联样式、无外部链接/CDN 依赖、对日志和响应执行 HTML 转义并隐藏 `Authorization` / 令牌等凭证）。
+  - `test-reports/<run-id>/schemathesis/index.html`：Schemathesis 原生 HTML 报告（`--report-html-path="test-reports/${RUN_ID}/schemathesis"`）。
+  - `test-reports/<run-id>/evidence/`：本轮结构化证据（`report.json`、`events.ndjson`、`test_regression.py`、`junit.xml`、`pytest.log`、`scenario-coverage.json` 等）。
+- **链接与缺失处理**：`index.html` 只使用相对路径（如 `schemathesis/index.html`、`evidence/report.json`）链接本轮实际存在且适合交付的文件，复制或打包整个 `test-reports/<run-id>/` 后相对链接保持有效；即使正常测试失败、空跑或出错，仍须按现有证据生成 `index.html` 并如实标记缺失证据。
+- **边界约束**：只做计划（plan-only）时不创建 `test-reports/` 目录或任何新产物。历史报告留在原处，离线核验时在观察记录的 `allowed_input_files` 中逐个声明其相对路径。手写 `tests/test_scenario_*.py` 等源文件留在原位。
+- **联合判定**：页首取两路证据中较严重的状态。优先级从高到低为不可采信、错误、缺失、部分完成、未执行、跳过、通过。页首也列出各路状态，缺失文件另列。退出码作为原始证据展示。
+
+```bash
+# 1. 单接口 Schemathesis（先获取 RUN_ID，再写报告并渲染 index.html）
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+ST_RC=0
+uvx schemathesis@4.34.3 run openapi.yaml --url "$API_BASE_URL" \
+  --phases=examples,coverage,fuzzing --max-examples=50 \
+  --report=html,json,ndjson \
+  --report-html-path="test-reports/${RUN_ID}/schemathesis" \
+  --report-json-path="test-reports/${RUN_ID}/evidence/report.json" \
+  --report-ndjson-path="test-reports/${RUN_ID}/evidence/events.ndjson" || ST_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode single --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC" --max-examples 50
+(exit "$ST_RC")
+
+# 2. 多接口 pytest 场景（手写测试保留原位，证据落 evidence/）
+RUN_ID="$(python3 scripts/render_report.py --new-run-id)"
+mkdir -p "test-reports/${RUN_ID}/evidence"
+PY_RC=0
+pytest -q tests/test_scenario_create_then_get_order.py \
+  --junitxml="test-reports/${RUN_ID}/evidence/junit.xml" > "test-reports/${RUN_ID}/evidence/pytest.log" 2>&1 || PY_RC=$?
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode scenario --pytest-exit-code "$PY_RC"
+(exit "$PY_RC")
+
+# 3. 联合测试（共用同一个 RUN_ID，汇总渲染同一份 index.html）
+python3 scripts/render_report.py --run-dir "test-reports/${RUN_ID}" \
+  --mode combined --planned-phases examples,coverage,fuzzing \
+  --schemathesis-exit-code "$ST_RC" --pytest-exit-code "$PY_RC"
+```
 
 ## 必须包含的章节
 
 1. **概览**
-   - 运行时间、总用例数、通过/失败/跳过数量
-   - 覆盖的操作数 / 总操作数
-   - 使用的 max-examples、phases、是否启用 stateful
+   - 运行时间、`exit_code`、主用例数（`test_cases.generated`）、通过/失败（`with_failures`）/错误（`errored`）/跳过数量，探针请求单独列示
+   - 覆盖的操作数（`selected` / `tested` / `errored` / `skipped` 及 `skip_reasons`）/ 总操作数
+   - 使用的 `max-examples`、各 `phases` 状态与 `skip_reason`、是否启用 `stateful`、缩减次数（缺证据标未知）
+   - 若跑出错误、空跑、阶段跳过或对账不一致，不得仅因 `with_failures == 0` 报通过
 
 2. **失败分析**（按优先级排序）
    - 失败接口 + 方法
@@ -37,6 +82,22 @@ connections: [case-volume, agent-prompts, ci-examples]
 7. **多接口场景**（运行场景时填写）
    - 记录场景名、每步通过 / 失败 / 跳过、变量来源和去向，以及清理结果。
    - 用状态码、断言或异常说明首个失败步骤。证据不足时将根因标记为待确认。
+
+## Schemathesis 判定与回填规则
+
+Schemathesis 4.34.3 报告禁止仅凭 `with_failures == 0` 判为通过。请使用 `--report=json,ndjson` 并联合读取 `exit_code`、`test_cases`（`generated` / `with_failures` / `errored`）、`phases`（`status` / `skip_reason`）与 `operations`（`selected` / `tested` / `errored` / `skipped` / `skip_reasons`）。上述关键字段必须具备有效类型与非负数值（如 `test_cases` 不得为 `null`、计数与 `failures`/`errors` 明细不得矛盾）：
+
+| 状态结论 | 触发条件 | 说明与缩减计数 |
+|---|---|---|
+| **通过** | `exit_code == 0`、固定四阶段 `examples`/`coverage`/`fuzzing`/`stateful` 均有有效记录（计划选中阶段均为 `success`，未选阶段均为 `skip`）、`operations.errored == 0`、无计划内跳过、`generated > 0`、`errored == 0`、`with_failures == 0`、`failures`/`errors` 明细均为空，且非探针分阶段合计与 `generated` 对账一致 | 唯一可判全通过的情况；缩减请求记 **`0`** |
+| **错误** | 关键字段有效且 `test_cases.errored > 0`、任一选中阶段 `status == "error"` 或 `operations.errored > 0`（如网络不可达导致 `errored=5, with_failures=0, exit_code=1`）；若同时缺少 `ScenarioFinished` 仍保留错误状态并标不可信 | 保留实际错误状态，不得报通过；缩减记 **未知** |
+| **未执行（空跑）** | 关键字段有效、`test_cases.generated == 0` 且 NDJSON 非探针数亦为 `0`，同时 `operations.tested == 0` 或 `exit_code == 2`（如 `No examples in schema`），且无错误 | 可信空跑，不得报通过；缩减记 **未知** |
+| **跳过** | 关键字段有效、`operations.skipped > 0` 或计划选中阶段 `status == "skip"` | 记录 `skip_reason`；缩减记 **未知** |
+| **部分完成** | 关键字段有效且存在 `with_failures > 0`、部分选中阶段/操作失败、未选阶段意外执行（非 `skip`），或 `generated > 0` 时仅缺少 `ScenarioFinished`（含通过形 JSON 缺 NDJSON 时） | 不可判总体通过，缺 `ScenarioFinished` 或未选阶段意外执行时同时标不可信；缩减记 **未知（缺证据）** |
+| **不可采信** | 报告为空对象 `{}`、`test_cases` 等关键字段缺失/类型非法、固定四阶段缺记录（如缺 `stateful`）、计数为 `0` 但 `failures`/`errors` 明细非空、`generated == 0` 但 NDJSON 有主用例事件、`generated > 0` 却出现 `tested == 0` 或 `exit_code == 2`（非真实错误）、非法 NDJSON，或非探针合计与 `generated` 不一致 | 不得判通过或可信空跑；缩减记 **未知** |
+
+- **非探针主用例统计与探针单列**：从 NDJSON `ScenarioFinished` 事件读取 `recorder.cases`，仅将 `not case.get("is_probe", False)` 计入非探针主用例，按 `phase` 与 `recorder.label` 累加；`is_probe == true` 的探针请求（如鉴权探针）**单独列示，不计入主用例**。
+- **分阶段对账**：`sum(各阶段非探针主用例)` 必须等于 JSON `test_cases.generated`。两者不等或存在非法 NDJSON 行时标为**不可采信**；`generated > 0` 但缺少 `ScenarioFinished` 事件时对账失败、结果标**不可信**（保留已有错误状态或记为**部分完成**），均不得判通过，缩减记**未知**。可用 `evals/verify_artifacts.py` 离线核对（详见 [用例数量与统一计划](case-volume.md#离线产物核验入口)）。
 
 ## 报告模板（可直接要求 Agent 填充）
 
@@ -81,6 +142,20 @@ connections: [case-volume, agent-prompts, ci-examples]
 **场景名**：create_then_get_order
 
 从确认草稿冻结去重后的已确认必测逻辑 ID 集合，令其数量为 N。待确认和不适用分别列出，不计入 N；确认范围有变更时另记基线。无论生成或执行时遗漏多少项，分母都用同一个 N。每列覆盖率 = 满足该列条件的逻辑 ID 数 ÷ N × 100%；N 为 0 时写 N/A。
+
+在 `evidence/scenario-coverage.json` 中用非负整数 `required_total` 记录固定分母，生成后和执行后更新四个计数时沿用同一分母。明确记录 `required_total: 0` 时，HTML 显示 N/A。旧记录缺少分母时，HTML 仅显示实际计数，并标为「分母未知」。
+
+```json
+{
+  "required_total": 8,
+  "planned": 8,
+  "generated": 7,
+  "executed": 4,
+  "passed": 3
+}
+```
+
+这段示例只列覆盖计数。完整记录另列各阶段缺口、待确认和不适用项。
 
 - **计划**要求该项的每个必要见证都有可执行用例和绑定断言。
 - **已生成**要求每个必要见证都能定位到生成的 pytest 用例与具体断言。
