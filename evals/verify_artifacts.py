@@ -15,7 +15,7 @@ class ArtifactValidationError(AssertionError):
     """Raised when generated configs, plans, or reports violate skill rules."""
 
 
-_VALID_PHASE_STATUSES = {"success", "failure", "error", "skip"}
+_VALID_PHASE_STATUSES = ("success", "failure", "error", "skip")
 _ALL_SCHEMATHESIS_PHASES = ("examples", "coverage", "fuzzing", "stateful")
 
 
@@ -343,7 +343,7 @@ def reconcile_schemathesis_report(
             continue
         try:
             ev = json.loads(raw)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             evidence_issues.append(f"invalid ndjson JSON at line {idx}")
             ndjson_valid = False
             continue
@@ -409,7 +409,7 @@ def reconcile_schemathesis_report(
 
     is_errored_run = (
         (errored or 0) > 0
-        or (ops_errored or 0) > 0
+        or (_is_non_neg_int(ops_errored) and ops_errored > 0)
         or any(s == "error" for s in planned_statuses.values())
     )
     empty_run_signal = (ops_tested == 0) or (exit_code == 2)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import html
 import json
 import re
@@ -106,12 +107,155 @@ def esc(value: Any) -> str:
     return html.escape(sanitize_text(value), quote=True)
 
 
+_FIELD_LABELS = {
+    "operation": "接口",
+    "check": "检查项",
+    "type": "类型",
+    "title": "标题",
+    "message": "消息",
+    "detail": "详情",
+    "request": "请求",
+    "response": "响应",
+    "method": "请求方法",
+    "url": "地址",
+    "status_code": "响应状态码",
+    "headers": "请求或响应头",
+    "body": "正文",
+    "expected": "预期",
+    "actual": "实际",
+    "reason": "原因",
+    "id": "标识",
+}
+_SECRET_FIELDS = {
+    "authorization", "proxyauthorization", "xapikey", "apikey", "xauthtoken",
+    "apitoken", "authtoken", "token", "accesstoken", "refreshtoken", "password", "secret",
+    "clientsecret", "cookie", "setcookie",
+}
+_JSON_DECODER = json.JSONDecoder()
+_STRUCTURED_START = re.compile(r'[\[{("]')
+_MAX_DIAGNOSTIC_CHARS = 262_144
+_MAX_STRUCTURED_CANDIDATES = 2_048
+_DIAGNOSTIC_LIMIT_NOTE = '<span class="muted">明细超出展示范围，完整内容见本轮证据</span>'
+
+
+def _is_secret_field(key: str) -> bool:
+    return key.lower().replace("-", "").replace("_", "") in _SECRET_FIELDS
+
+
+def _render_diagnostic(value: Any, depth: int = 0) -> str:
+    if depth >= 24:
+        return '<span class="muted">层级过深，完整内容见证据文件</span>'
+    if isinstance(value, dict):
+        if not value:
+            return '<span class="muted">空对象</span>'
+        header_name = value.get("name")
+        named_secret = isinstance(header_name, str) and _is_secret_field(header_name)
+        rows = []
+        for key, item in value.items():
+            field = str(key)
+            label = _FIELD_LABELS.get(field, field)
+            masked = _is_secret_field(field) or (named_secret and field == "value")
+            detail = "[Filtered]" if masked else _render_diagnostic(item, depth + 1)
+            rows.append(f'<dt>{esc(label)}</dt><dd>{detail}</dd>')
+        return f'<dl class="fields">{"".join(rows)}</dl>'
+    if isinstance(value, (list, tuple, set)):
+        if not value:
+            return '<span class="muted">空列表</span>'
+        if (
+            isinstance(value, (list, tuple)) and len(value) == 2
+            and isinstance(value[0], str) and _is_secret_field(value[0])
+        ):
+            return _render_diagnostic({value[0]: value[1]}, depth + 1)
+        items = "".join(f"<li>{_render_diagnostic(item, depth + 1)}</li>" for item in value)
+        return f'<ol class="diagnostic-list">{items}</ol>'
+    if isinstance(value, str):
+        return _render_diagnostic_text(value, depth)
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    return "—" if value is None else esc(value)
+
+
+def _structured_text_at(text: str, start: int) -> tuple[Any, int] | None:
+    opening = text[start]
+    try:
+        value, end = _JSON_DECODER.raw_decode(text, start)
+    except json.JSONDecodeError:
+        # Pytest may emit a standalone Python container. Keep that fallback line-scoped.
+        if opening not in "{[(":
+            return None
+        line_start = text.rfind("\n", 0, start) + 1
+        if text[line_start:start].strip():
+            return None
+        line_end = text.find("\n", start)
+        if line_end < 0:
+            line_end = len(text)
+        if line_end - start > 16_384:
+            return None
+        try:
+            value, end = ast.literal_eval(text[start:line_end].strip()), line_end
+        except (ValueError, SyntaxError, RecursionError):
+            return None
+    if opening == "[" and isinstance(value, list) and len(value) == 1 and type(value[0]) in (int, str):
+        # Preserve common path and expression subscripts such as /orders/[7] and values[0].
+        before = text[start - 1] if start else ""
+        after = text[end:end + 1]
+        if before and (before.isalnum() or before in "_./\\") or after in ("/", "\\"):
+            return None
+    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    return (value, end) if isinstance(value, (dict, list, tuple)) else None
+
+
+def _render_diagnostic_text(text: str, depth: int) -> str:
+    """Replace parsed containers while retaining the escaped text around each fragment."""
+    if len(text) > _MAX_DIAGNOSTIC_CHARS:
+        return _DIAGNOSTIC_LIMIT_NOTE
+
+    parts = []
+    cursor = plain_start = 0
+    for _ in range(_MAX_STRUCTURED_CANDIDATES):
+        candidate = _STRUCTURED_START.search(text, cursor)
+        if candidate is None:
+            break
+        start = candidate.start()
+        try:
+            record = _structured_text_at(text, start)
+        except (ValueError, RecursionError):
+            return "".join(parts) + _DIAGNOSTIC_LIMIT_NOTE
+        if record is None:
+            cursor = start + 1
+            continue
+        if start > plain_start:
+            parts.append(f'<span class="diagnostic-text">{esc(text[plain_start:start])}</span>')
+        value, cursor = record
+        parts.append(_render_diagnostic(value, depth + 1))
+        plain_start = cursor
+    else:
+        # The unscanned tail may contain structured credentials. Leave it in the evidence.
+        if _STRUCTURED_START.search(text, cursor) is not None:
+            return "".join(parts) + _DIAGNOSTIC_LIMIT_NOTE
+
+    if plain_start < len(text):
+        parts.append(f'<span class="diagnostic-text">{esc(text[plain_start:])}</span>')
+    return "".join(parts) or "—"
+
+
+def _render_diagnostic_group(title: str, records: Any) -> str:
+    if records is None or records == []:
+        return ""
+    format_note = "" if isinstance(records, list) else '<p class="muted">证据字段应为列表</p>'
+    return f"<section><h3>{title}</h3>{format_note}{_render_diagnostic(records)}</section>"
+
+
 def _load_json_safe(path: Path) -> tuple[Any | None, str | None]:
     if not path.is_file():
         return None, f"缺失文件：{path.name}"
     try:
         return json.loads(path.read_text(encoding="utf-8")), None
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return None, f"解析失败（{path.name}）：{exc}"
 
 
@@ -120,20 +264,19 @@ def _parse_junit_xml(path: Path) -> dict[str, Any]:
         return {"present": False, "error": f"缺失文件：{path.name}", "cases": []}
     try:
         root = ET.fromstring(path.read_text(encoding="utf-8"))
-    except (OSError, ET.ParseError) as exc:
-        return {"present": False, "error": f"JUnit XML 解析失败：{exc}", "cases": []}
+        suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+        if any(suite.tag != "testsuite" for suite in suites):
+            raise ValueError("预期 testsuite 元素")
+        total, failures, errors, skipped = (
+            sum(int(suite.get(field, "0") or "0") for suite in suites)
+            for field in ("tests", "failures", "errors", "skipped")
+        )
+        duration = sum(float(suite.get("time", "0") or "0") for suite in suites)
+    except (OSError, ET.ParseError, ValueError):
+        return {"present": False, "error": "JUnit XML 解析失败：无法读取或格式无效", "cases": []}
 
-    suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
-    total = failures = errors = skipped = 0
-    duration = 0.0
     cases: list[dict[str, Any]] = []
-
     for suite in suites:
-        total += int(suite.attrib.get("tests", 0) or 0)
-        failures += int(suite.attrib.get("failures", 0) or 0)
-        errors += int(suite.attrib.get("errors", 0) or 0)
-        skipped += int(suite.attrib.get("skipped", 0) or 0)
-        duration += float(suite.attrib.get("time", 0.0) or 0.0)
         for tc in suite.findall("testcase"):
             name = tc.attrib.get("name", "<unknown>")
             cls = tc.attrib.get("classname", "")
@@ -143,16 +286,21 @@ def _parse_junit_xml(path: Path) -> dict[str, Any]:
             skip_el = tc.find("skipped")
             if fail_el is not None:
                 st = "失败"
-                detail = fail_el.attrib.get("message") or (fail_el.text or "")
+                detail_element = fail_el
             elif err_el is not None:
                 st = "错误"
-                detail = err_el.attrib.get("message") or (err_el.text or "")
+                detail_element = err_el
             elif skip_el is not None:
                 st = "跳过"
-                detail = skip_el.attrib.get("message") or (skip_el.text or "")
+                detail_element = skip_el
             else:
                 st = "通过"
-                detail = ""
+                detail_element = None
+            detail: Any = None
+            if detail_element is not None:
+                message = detail_element.get("message")
+                body = detail_element.text
+                detail = {"message": message, "body": body} if message and body and message != body else message or body
             cases.append(
                 {
                     "classname": cls,
@@ -218,12 +366,14 @@ def render_report(
 
     report_json, json_err = _load_json_safe(evidence_dir / "report.json")
     ndjson_path = evidence_dir / "events.ndjson"
-    ndjson_lines = (
-        ndjson_path.read_text(encoding="utf-8").splitlines()
-        if ndjson_path.is_file()
-        else []
-    )
     ndjson_missing = not ndjson_path.is_file()
+    ndjson_error = None
+    ndjson_lines = []
+    if not ndjson_missing:
+        try:
+            ndjson_lines = ndjson_path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            ndjson_error = "无法读取 UTF-8 阶段事件文件"
 
     st_summary: dict[str, Any] | None = None
     if mode in {"single", "combined"} or report_json is not None or not ndjson_missing:
@@ -231,6 +381,11 @@ def render_report(
             st_summary = reconcile_schemathesis_report(
                 report_json, ndjson_lines, planned_phases=planned_phases
             )
+            if ndjson_error:
+                st_summary["status"] = "untrusted"
+                st_summary["trustworthy"] = st_summary["reconciled"] = False
+                st_summary["shrinking"] = "unknown"
+                st_summary["evidence_issues"].append(ndjson_error)
         else:
             st_summary = {
                 "status": "missing",
@@ -258,6 +413,8 @@ def render_report(
         if (evidence_dir / "scenario-coverage.json").is_file()
         else (None, None)
     )
+    if (evidence_dir / "scenario-coverage.json").is_file() and cov_err is None and not isinstance(cov_json, dict):
+        cov_err = "场景覆盖证据应为对象（scenario-coverage.json）"
     pytest_log_path = evidence_dir / "pytest.log"
     pytest_log_text = (
         pytest_log_path.read_text(encoding="utf-8", errors="replace")
@@ -318,6 +475,8 @@ def render_report(
             missing_notes.append(f"evidence/report.json（{json_err}）")
         if ndjson_missing:
             missing_notes.append("evidence/events.ndjson（缺失阶段事件文件，无法分阶段对账）")
+        elif ndjson_error:
+            missing_notes.append(f"evidence/events.ndjson（{ndjson_error}）")
     if mode in {"scenario", "combined"}:
         if junit_info and not junit_info["present"]:
             missing_notes.append(f"evidence/junit.xml（{junit_info['error']}）")
@@ -338,7 +497,7 @@ def render_report(
   :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --border:#e2e8f0;
            --ok:#166534; --ok-bg:#dcfce7; --warn:#92400e; --warn-bg:#fef3c7; --err:#991b1b; --err-bg:#fee2e2; --link:#1d4ed8; }}
   * {{ box-sizing: border-box; }}
-  body {{ margin:0; padding:24px; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
+  body {{ overflow-wrap:anywhere; margin:0; padding:24px; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }}
   .container {{ max-width:1080px; margin:0 auto; }}
   .card {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:16px 20px; margin-bottom:16px; }}
   h1 {{ margin:0 0 8px; font-size:22px; }}
@@ -351,7 +510,21 @@ def render_report(
   table {{ width:100%; border-collapse:collapse; margin-top:8px; font-size:13px; }}
   th, td {{ border:1px solid var(--border); padding:8px 10px; text-align:left; vertical-align:top; }}
   th {{ background:#f1f5f9; font-weight:600; }}
-  pre {{ background:#0f172a; color:#f8fafc; padding:12px; border-radius:6px; overflow-x:auto; font-size:12px; white-space:pre-wrap; word-break:break-word; }}
+  h3 {{ font-size:14px; margin:16px 0 6px; }}
+  .fields {{ margin:4px 0; padding-left:10px; border-left:2px solid var(--border); }}
+  .fields dt {{ color:var(--muted); font-weight:600; }}
+  .fields dd {{ margin:0 0 6px; }}
+  .diagnostic-list {{ margin:4px 0; padding-inline-start:20px; }}
+  .diagnostic-list > li + li {{ margin-top:6px; }}
+  .diagnostic-text {{ white-space:pre-wrap; }}
+  .log {{ padding:10px; background:#f1f5f9; border-radius:6px; }}
+  .log > .diagnostic-text {{ display:block; }}
+  @media (max-width:600px) {{
+    body {{ padding:8px; }}
+    .card, th, td {{ padding:6px; }}
+    .fields {{ padding-left:5px; }}
+    .diagnostic-list {{ padding-inline-start:14px; }}
+  }}
   a {{ color:var(--link); text-decoration:none; }}
   a:hover {{ text-decoration:underline; }}
   ul {{ margin:6px 0; padding-left:20px; }}
@@ -395,7 +568,9 @@ def render_report(
     # Schemathesis section
     if st_summary is not None:
         phases_dict = report_json.get("phases", {}) if isinstance(report_json, dict) else {}
-        ops_dict = report_json.get("operations", {}) if isinstance(report_json, dict) else {}
+        ops_dict = report_json.get("operations") if isinstance(report_json, dict) else None
+        if not isinstance(ops_dict, dict):
+            ops_dict = {}
         phase_rows = []
         for ph in ("examples", "coverage", "fuzzing", "stateful"):
             ph_info = phases_dict.get(ph, {}) if isinstance(phases_dict, dict) else {}
@@ -403,34 +578,32 @@ def render_report(
             skip_reason = ph_info.get("skip_reason") if isinstance(ph_info, dict) else None
             main_cnt = st_summary["main_cases_by_phase"].get(ph, 0)
             phase_rows.append(
-                f"<tr><td><code>{esc(ph)}</code></td><td>{esc(ph_status)}</td>"
-                f"<td>{esc(skip_reason or '—')}</td><td>{esc(main_cnt)}</td></tr>"
+                f"<tr><td><code>{esc(ph)}</code></td><td>{_render_diagnostic(ph_status)}</td>"
+                f"<td>{_render_diagnostic(skip_reason or '—')}</td><td>{esc(main_cnt)}</td></tr>"
             )
         issues_html = (
             "".join(f"<li>{esc(i)}</li>" for i in st_summary.get("evidence_issues", []))
             or '<li class="muted">无对账或字段异常</li>'
         )
 
-        # Failure & error details
-        detail_blocks: list[str] = []
+        failures_html = ""
         if isinstance(report_json, dict):
-            for fail in report_json.get("failures", []) or []:
-                if isinstance(fail, dict):
-                    detail_blocks.append(f"<li><strong>Failure:</strong> {esc(json.dumps(fail, ensure_ascii=False))}</li>")
-            for err in report_json.get("errors", []) or []:
-                if isinstance(err, dict):
-                    detail_blocks.append(f"<li><strong>Error:</strong> {esc(json.dumps(err, ensure_ascii=False))}</li>")
-        failures_html = f"<ul>{''.join(detail_blocks)}</ul>" if detail_blocks else '<p class="muted">无结构化失败或错误明细</p>'
+            failures_html = (
+                _render_diagnostic_group("失败明细", report_json.get("failures"))
+                + _render_diagnostic_group("错误明细", report_json.get("errors"))
+            )
+        if not failures_html:
+            failures_html = '<p class="muted">无结构化失败或错误明细</p>'
 
         parts.append(
             f"""  <div class="card">
     <h2>Schemathesis 契约与模糊测试判定 {_render_badge(st_summary['status'])}</h2>
     <table>
       <tr><th>指标</th><th>值</th><th>说明</th></tr>
-      <tr><td>退出码 (exit_code)</td><td><code>{esc(st_summary['exit_code'])}</code></td><td>状态以已核对证据为准（不单凭退出码判定）</td></tr>
+      <tr><td>退出码 (exit_code)</td><td><code>{_render_diagnostic(st_summary['exit_code'])}</code></td><td>状态以已核对证据为准（不单凭退出码判定）</td></tr>
       <tr><td>可信与对账</td><td>trustworthy={esc(st_summary['trustworthy'])}, reconciled={esc(st_summary['reconciled'])}</td><td>非探针合计 {esc(st_summary['main_cases_total'])} vs JSON generated {esc(st_summary['generated'])}</td></tr>
       <tr><td>主用例 / 失败 / 错误</td><td>generated={esc(st_summary['generated'])}, with_failures={esc(st_summary['with_failures'])}, errored={esc(st_summary['errored'])}</td><td>探针请求（单列）：{esc(st_summary['probes_total'])}</td></tr>
-      <tr><td>操作覆盖</td><td>selected={esc(ops_dict.get('selected'))}, tested={esc(ops_dict.get('tested'))}, errored={esc(ops_dict.get('errored'))}, skipped={esc(ops_dict.get('skipped'))}</td><td>跳过原因：{esc(st_summary['skip_reasons'] or '无')}</td></tr>
+      <tr><td>操作覆盖</td><td>selected={_render_diagnostic(ops_dict.get('selected'))}, tested={_render_diagnostic(ops_dict.get('tested'))}, errored={_render_diagnostic(ops_dict.get('errored'))}, skipped={_render_diagnostic(ops_dict.get('skipped'))}</td><td>跳过原因：{_render_diagnostic(st_summary['skip_reasons'] or '无')}</td></tr>
       <tr><td>失败缩减（shrinking）</td><td><code>{esc(st_summary['shrinking'])}</code></td><td>仅在完整通过且对账一致时记 0，其余为 unknown</td></tr>
     </table>
     <table>
@@ -451,7 +624,7 @@ def render_report(
             for c in junit_info["cases"]:
                 tc_rows.append(
                     f"<tr><td><code>{esc(c['name'])}</code></td><td>{esc(c['status'])}</td>"
-                    f"<td>{esc(c['time'])}s</td><td>{esc(c['detail'] or '—')}</td></tr>"
+                    f"<td>{esc(c['time'])}s</td><td>{_render_diagnostic(c['detail'])}</td></tr>"
                 )
             junit_summary = (
                 f"tests={junit_info['tests']}, passed={junit_info['passed']}, "
@@ -475,7 +648,9 @@ def render_report(
                 ("passed", "已通过"),
             ):
                 cnt = cov_json.get(label_key, 0)
-                if n_val is None:
+                if not isinstance(cnt, int) or isinstance(cnt, bool) or cnt < 0:
+                    ratio_cell = "计数无效"
+                elif n_val is None:
                     ratio_cell = f"{cnt}（分母未知）"
                 elif n_val == 0:
                     ratio_cell = f"{cnt}/0（N/A）"
@@ -490,18 +665,21 @@ def render_report(
                     gaps_list = []
                 cov_rows.append(
                     f"<tr><td>{esc(title_zh)}</td><td>{esc(ratio_cell)}</td>"
-                    f"<td>{esc(', '.join(str(g) for g in gaps_list) if gaps_list else '无')}</td></tr>"
+                    f"<td>{_render_diagnostic(gaps_list if gaps_list else '无')}</td></tr>"
                 )
             cov_html = (
                 f"<p><strong>场景逻辑覆盖（{esc(den_note)}）：</strong></p>"
                 f"<table><tr><th>阶段</th><th>数量与比例</th><th>缺口逻辑 ID</th></tr>{''.join(cov_rows)}</table>"
-                f"<p><strong>待确认 (pending)：</strong> {esc(cov_json.get('pending') or '无')} ｜ "
-                f"<strong>不适用 (not_applicable)：</strong> {esc(cov_json.get('not_applicable') or '无')}</p>"
+                f"<div><strong>待确认 (pending)</strong> {_render_diagnostic(cov_json.get('pending') or '无')}</div>"
+                f"<div><strong>不适用 (not_applicable)</strong> {_render_diagnostic(cov_json.get('not_applicable') or '无')}</div>"
             )
         elif cov_err:
             cov_html = f"<p class='badge badge-err'>{esc(cov_err)}</p>"
 
-        log_html = f"<p><strong>Pytest 日志摘要（已脱敏）：</strong></p><pre>{esc(pytest_log_text)}</pre>" if pytest_log_text else ""
+        log_html = (
+            f'<h3>Pytest 日志（已脱敏）</h3><div class="log">{_render_diagnostic_text(pytest_log_text, 0)}</div>'
+            if pytest_log_text else ""
+        )
 
         parts.append(
             f"""  <div class="card">
